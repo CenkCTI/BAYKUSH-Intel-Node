@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { Client } from "pg";
+import { indexFixtureEnabled } from "./lib/node8p-index-catalog.js";
+import { benchmarkIndexScenario, benchmarkIndexWrites } from "./lib/node8p-index-benchmark.js";
 import { enqueueProjectionCandidates, projectionCandidateSql, projectionInsertSql, PROJECTION_SCOPE_CAP, RAW_MEASUREMENT_KEYS, type ProjectionTarget, type ProjectionVariant } from "../src/measurement/projection/candidate-sql.js";
 
 const mode = process.argv[2];
@@ -7,6 +9,7 @@ const databaseUrl = process.env.DATABASE_URL ?? "";
 if (!databaseUrl || (mode !== "fixture" && mode !== "restored") || process.argv.length !== 3) throw new Error("Usage: fixture or restored against an isolated database");
 if (mode === "fixture" && process.env.NODE8P_SQL_FIXTURE_CONFIRMED !== "true") throw new Error("Explicit isolated fixture confirmation required");
 if (mode === "restored" && process.env.NODE8P_SQL_RESTORED_CONFIRMED !== "true") throw new Error("Explicit restored database confirmation required");
+const runIndexTrials = indexFixtureEnabled(mode);
 const url = new URL(databaseUrl);
 assert.ok(["localhost", "127.0.0.1", "[::1]"].includes(url.hostname), "Database must be accessible via local loopback");
 const client = new Client({ connectionString: databaseUrl, connectionTimeoutMillis: 2500 });
@@ -216,18 +219,22 @@ try {
     phase = "fixture-setup";
     await createFixture();
     const results = [await scenario("all-jobs-present", true)];
+    if (runIndexTrials) await benchmarkIndexScenario(client, "measurement", "all-jobs-present");
     for (const r of results[0]?.results ?? []) assert.ok(r.parity.every((p) => p.count === 0));
     await leavePending(3, 60);
     results.push(await scenario("near-drained-mixed-targets", true));
+    if (runIndexTrials) await benchmarkIndexScenario(client, "measurement", "near-drained-mixed-targets");
     phase = "insertion-parity";
     const insert = await insertionParity();
     await leavePending(6000, 6000);
     results.push(await scenario("large-backlog", true));
+    if (runIndexTrials) await benchmarkIndexScenario(client, "measurement", "large-backlog");
     // Activation changes job identity: old-version rows are retained; new head
     // calculation becomes eligible even for previously processed inputs.
     await client.query(`UPDATE measurement_definition_heads h SET active_calculation_id=c.id
       FROM measurement_calculation_versions c WHERE c.measurement_definition_id=h.active_definition_id AND c.calculation_version='v2'`);
     results.push(await scenario("new-calculation-version", true));
+    if (runIndexTrials) await benchmarkIndexScenario(client, "measurement", "new-calculation-version");
     // Deliberately create legacy-priority ties at the start; same eligible
     // quality/order, but exact IDs selected within a tied prefix are unspecified.
     for (const table of ["raw_source_records", "canonical_evidence_records"]) await client.query(
@@ -241,6 +248,7 @@ try {
       WHERE measurement_key=$1`, [RAW_MEASUREMENT_KEYS[0]]);
     await client.query("ANALYZE measurement_definitions");
     results.push(await scenario("scope-probe-overflow", false));
+    if (runIndexTrials) await benchmarkIndexWrites(client, "measurement");
     const context = await datasetContext();
     await client.query("ROLLBACK");
     console.log(JSON.stringify({ schemaVersion: "NODE8P_MEASUREMENT_QUERY_BENCHMARK_V1", mode, postgresVersion: version,

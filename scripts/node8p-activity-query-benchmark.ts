@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { Client } from "pg";
+import { indexFixtureEnabled } from "./lib/node8p-index-catalog.js";
+import { benchmarkIndexScenario, benchmarkIndexWrites } from "./lib/node8p-index-benchmark.js";
 import { ACTIVITY_CANDIDATE_PROBE_CAP, activityCandidateSql, type ActivityCandidateKind, type ActivityCandidateVariant } from "../src/discovery/activity-candidate-sql.js";
 
 const mode = process.argv[2];
@@ -7,6 +9,7 @@ const databaseUrl = process.env.DATABASE_URL ?? "";
 if (!databaseUrl || (mode !== "fixture" && mode !== "restored") || process.argv.length !== 3) throw new Error("Usage: fixture or restored against an isolated database");
 if (mode === "fixture" && process.env.NODE8P_SQL_FIXTURE_CONFIRMED !== "true") throw new Error("Explicit isolated fixture confirmation required");
 if (mode === "restored" && process.env.NODE8P_SQL_RESTORED_CONFIRMED !== "true") throw new Error("Explicit restored database confirmation required");
+const runIndexTrials = indexFixtureEnabled(mode);
 const url = new URL(databaseUrl);
 assert.ok(["localhost", "127.0.0.1", "[::1]"].includes(url.hostname), "Database must be accessible via local loopback");
 const client = new Client({ connectionString: databaseUrl, connectionTimeoutMillis: 2500 });
@@ -192,15 +195,19 @@ try {
     await client.query("SET LOCAL lock_timeout = '1s'");
     await createFixture();
     const results = [await scenario("all-receipted", 0, true)];
+    if (runIndexTrials) await benchmarkIndexScenario(client, "activity", "all-receipted");
     for (const [label, count] of [["near-drained", 17], ["probe-exact-cap", ACTIVITY_CANDIDATE_PROBE_CAP], ["probe-overflow", ACTIVITY_CANDIDATE_PROBE_CAP + 1]] as const) {
       await leaveUnreceipted(count);
       results.push(await scenario(label, count, label !== "probe-exact-cap"));
+      if (runIndexTrials && label === "near-drained") await benchmarkIndexScenario(client, "activity", label);
     }
     await client.query("UPDATE node7_derivation_policy_heads SET current_revision_id=$1 WHERE policy_key='DISCOVERY'", [newPolicy]);
     await client.query("UPDATE node7_derivation_policy_heads SET current_revision_id=$1 WHERE policy_key='CONVERGENCE'", [newConvergence]);
     results.push(await scenario("new-policy-large-backlog", N, true));
+    if (runIndexTrials) await benchmarkIndexScenario(client, "activity", "new-policy-large-backlog");
     await client.query("DELETE FROM node7_derivation_policy_heads");
     results.push(await scenario("missing-current-policy", null, false));
+    if (runIndexTrials) await benchmarkIndexWrites(client, "activity");
     const context = await datasetContext();
     await client.query("ROLLBACK");
     for (const result of results) {
