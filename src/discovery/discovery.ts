@@ -1,4 +1,4 @@
-import { observeHandledWorkerError } from "../runtime/worker-telemetry.js";
+import { observeHandledWorkerError, observeCommittedQueueTransition } from "../runtime/worker-telemetry.js";
 import { createHash } from "node:crypto";
 import type { PoolClient } from "pg";
 import { pool, withTransaction } from "../db/pool.js";
@@ -86,6 +86,7 @@ export async function queuePendingDiscoveryJobs(limit = 500): Promise<number> {
       [row.entity_type,row.entity_key,window.start,window.end,row.policy_revision_id,row.history_revision_id,key],
     );
     queued += inserted.rowCount ?? 0;
+    observeCommittedQueueTransition("committedEnqueued", inserted.rowCount ?? 0);
   }
   for (const row of activity.rows) {
     const key = sha256({ projectionKind: "DISCOVERY", inputKind: "ACTIVITY", inputId: row.activity_revision_id, policyRevisionId: row.policy_revision_id });
@@ -98,6 +99,7 @@ export async function queuePendingDiscoveryJobs(limit = 500): Promise<number> {
       [row.entity_type,row.entity_key,row.resolution,row.bucket_start.toISOString(),row.bucket_end.toISOString(),row.policy_revision_id,row.activity_revision_id,key],
     );
     queued += inserted.rowCount ?? 0;
+    observeCommittedQueueTransition("committedEnqueued", inserted.rowCount ?? 0);
   }
   return queued;
 }
@@ -298,7 +300,7 @@ async function projectCompositionDiscovery(client: PoolClient, job: DiscoveryJob
 
 export async function processNextDiscoveryJob(workerId:string):Promise<boolean>{
   if(!workerId.trim())throw new Error("NODE-7 discovery worker requires a worker id");
-  return withTransaction(async(client)=>{
+  const succeeded = await withTransaction(async(client)=>{
     const job=await claimDiscoveryJob(client,workerId);if(!job)return false;
     try{
       if(job.trigger_entity_history_revision_id)await projectHistoryDiscovery(client,job);
@@ -312,6 +314,8 @@ export async function processNextDiscoveryJob(workerId:string):Promise<boolean>{
       return false;
     }
   });
+  if (succeeded) observeCommittedQueueTransition("committedSucceeded", 1);
+  return succeeded;
 }
 
 export async function processNode7DiscoveryBatch(input:{workerId:string;queueLimit?:number;processLimit?:number}):Promise<{queued:number;processed:number}>{

@@ -1,4 +1,4 @@
-import { observeHandledWorkerError } from "../../runtime/worker-telemetry.js";
+import { observeHandledWorkerError, observeCommittedQueueTransition } from "../../runtime/worker-telemetry.js";
 import { createHash } from "node:crypto";
 import type { PoolClient } from "pg";
 import { pool, withTransaction } from "../../db/pool.js";
@@ -73,6 +73,7 @@ export async function queuePendingGeographyJobs(limit = 250): Promise<number> {
       [row.entity_type,row.entity_key,now.toISOString(),end.toISOString(),row.policy_revision_id,row.history_revision_id,idempotencyKey],
     );
     queued += inserted.rowCount ?? 0;
+    observeCommittedQueueTransition("committedEnqueued", inserted.rowCount ?? 0);
   }
   return queued;
 }
@@ -223,7 +224,7 @@ async function projectGeography(client: PoolClient, job: GeographyJobRow): Promi
 
 export async function processNextGeographyJob(workerId: string): Promise<boolean> {
   if (!workerId.trim()) throw new Error("NODE-7 geography worker requires worker id");
-  return withTransaction(async (client) => {
+  const succeeded = await withTransaction(async (client) => {
     const job = await claimGeographyJob(client, workerId);
     if (!job) return false;
     try {
@@ -240,6 +241,8 @@ export async function processNextGeographyJob(workerId: string): Promise<boolean
       return false;
     }
   });
+  if (succeeded) observeCommittedQueueTransition("committedSucceeded", 1);
+  return succeeded;
 }
 
 export async function processNode7GeographyBatch(input: { workerId: string; queueLimit?: number; processLimit?: number }): Promise<{ queued: number; processed: number }> {

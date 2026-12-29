@@ -49,6 +49,10 @@ jobs:
           npm run test:node4-backfill
       - name: NODE-8C database role acceptance
         run: node scripts/node8-db-role-acceptance.mjs
+      - name: NODE-8P bounded queue PostgreSQL acceptance
+        env:
+          NODE8P_QUEUE_TEST_CONFIRMED: "true"
+        run: npx tsx scripts/test-node8p-queues.ts
       - name: NODE-8G operations health acceptance
         run: npm run test:node8g
       - name: NODE-8H deterministic release and rollback acceptance

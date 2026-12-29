@@ -1,4 +1,4 @@
-import { observeHandledWorkerError } from "../runtime/worker-telemetry.js";
+import { observeHandledWorkerError, observeCommittedQueueTransition } from "../runtime/worker-telemetry.js";
 import { createHash } from "node:crypto";
 import type { PoolClient } from "pg";
 import { pool, withTransaction } from "../db/pool.js";
@@ -66,6 +66,7 @@ export async function queuePendingConvergenceJobs(limit = 500): Promise<number> 
       ],
     );
     queued += inserted.rowCount ?? 0;
+    observeCommittedQueueTransition("committedEnqueued", inserted.rowCount ?? 0);
   }
   return queued;
 }
@@ -363,7 +364,7 @@ async function recomputeConvergence(client: PoolClient, job: ConvergenceJobRow):
 
 export async function processNextConvergenceJob(workerId: string): Promise<boolean> {
   if (!workerId.trim()) throw new Error("NODE-7 convergence worker requires a worker id");
-  return withTransaction(async (client) => {
+  const succeeded = await withTransaction(async (client) => {
     const job = await claimConvergenceJob(client, workerId);
     if (!job) return false;
     try {
@@ -383,6 +384,8 @@ export async function processNextConvergenceJob(workerId: string): Promise<boole
       return false;
     }
   });
+  if (succeeded) observeCommittedQueueTransition("committedSucceeded", 1);
+  return succeeded;
 }
 
 export async function processNode7ConvergenceBatch(input: {

@@ -45,6 +45,9 @@ interface StageCounters {
   returnedUnits: number;
   queuedUnits: number;
   processedUnits: number;
+  committedEnqueued: number;
+  committedSucceeded: number;
+  committedRemoved: number;
   elapsedMsTotal: number;
   elapsedMsMax: number | null;
   elapsedMsLast: number | null;
@@ -56,6 +59,7 @@ function stageCounters(): StageCounters {
   return {
     started: 0, returned: 0, threw: 0,
     returnedUnits: 0, queuedUnits: 0, processedUnits: 0,
+    committedEnqueued: 0, committedSucceeded: 0, committedRemoved: 0,
     elapsedMsTotal: 0, elapsedMsMax: null, elapsedMsLast: null,
     handledErrors: errorCounts(), escapedErrors: errorCounts(),
   };
@@ -68,6 +72,13 @@ const activeObservation = new AsyncLocalStorage<{ counters: StageCounters; activ
 export function observeHandledWorkerError(error: unknown): void {
   const observation = activeObservation.getStore();
   if (observation?.active) observation.counters.handledErrors[classifyWorkerError(error)] += 1;
+}
+
+// Call after a successful autocommit statement or after withTransaction resolves.
+// These are observed committed transitions, not durable global totals.
+export function observeCommittedQueueTransition(kind: "committedEnqueued" | "committedSucceeded" | "committedRemoved", count: number): void {
+  const observation = activeObservation.getStore();
+  if (observation?.active) observation.counters[kind] += units(count);
 }
 
 function units(value: number): number {

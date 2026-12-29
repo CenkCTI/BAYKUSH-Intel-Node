@@ -1,4 +1,4 @@
-import { observeHandledWorkerError } from "../runtime/worker-telemetry.js";
+import { observeHandledWorkerError, observeCommittedQueueTransition } from "../runtime/worker-telemetry.js";
 import { createHash } from "node:crypto";
 import type { PoolClient } from "pg";
 import { pool, withTransaction } from "../db/pool.js";
@@ -128,6 +128,7 @@ export async function queuePendingActivityProjectionJobs(limit = 500): Promise<n
         ],
       );
       queued += inserted.rowCount ?? 0;
+      observeCommittedQueueTransition("committedEnqueued", inserted.rowCount ?? 0);
     }
   }
   return queued;
@@ -374,7 +375,7 @@ async function recomputeActivityBucket(client: PoolClient, job: ActivityJobRow):
 
 export async function processNextActivityProjectionJob(workerId: string): Promise<boolean> {
   if (!workerId.trim()) throw new Error("NODE-7 activity worker requires a worker id");
-  return withTransaction(async (client) => {
+  const succeeded = await withTransaction(async (client) => {
     const job = await claimActivityJob(client, workerId);
     if (!job) return false;
     try {
@@ -394,6 +395,8 @@ export async function processNextActivityProjectionJob(workerId: string): Promis
       return false;
     }
   });
+  if (succeeded) observeCommittedQueueTransition("committedSucceeded", 1);
+  return succeeded;
 }
 
 export async function processNode7ActivityBatch(input: {

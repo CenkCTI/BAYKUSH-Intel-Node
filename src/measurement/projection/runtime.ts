@@ -1,4 +1,4 @@
-import { observeHandledWorkerError } from "../../runtime/worker-telemetry.js";
+import { observeHandledWorkerError, observeCommittedQueueTransition } from "../../runtime/worker-telemetry.js";
 import type { PoolClient } from "pg";
 import { pool, withTransaction } from "../../db/pool.js";
 import { safeFailureMessage } from "../../runtime/failure.js";
@@ -91,7 +91,7 @@ export async function discoverProjectionJobs(limit = 500): Promise<number> {
     throw new Error("Invalid projection discovery limit");
   }
 
-  return withTransaction(async (client) => {
+  const enqueued = await withTransaction(async (client) => {
     const canonical = await client.query(
       `INSERT INTO measurement_projection_jobs(
          measurement_calculation_id,target_kind,canonical_record_id,
@@ -149,6 +149,8 @@ export async function discoverProjectionJobs(limit = 500): Promise<number> {
 
     return (canonical.rowCount ?? 0) + (raw.rowCount ?? 0);
   });
+  observeCommittedQueueTransition("committedEnqueued", enqueued);
+  return enqueued;
 }
 
 const projectionSourceKeys = [...measurementSourceProjectors.keys()];
@@ -552,7 +554,7 @@ async function persistSuccess(input: {
   canonical?: CanonicalProjectionInput;
   raw?: RawProjectionInput;
 }): Promise<void> {
-  await withTransaction(async (client) => {
+  const committed = await withTransaction(async (client) => {
     await assertLease(client, input.job.id, input.workerId);
     let written = 0;
 
@@ -576,7 +578,7 @@ async function persistSuccess(input: {
       await processEntityObservations({ client, canonical: input.canonical });
     }
 
-    await client.query(
+    const updated = await client.query(
       `UPDATE measurement_projection_jobs
        SET state='SUCCEEDED',output_fact_count=$2,finished_at=now(),
            lease_owner=NULL,lease_expires_at=NULL,
@@ -584,7 +586,9 @@ async function persistSuccess(input: {
        WHERE id=$1`,
       [input.job.id, written],
     );
+    return updated.rowCount ?? 0;
   });
+  observeCommittedQueueTransition("committedSucceeded", committed);
 }
 
 async function persistFailure(
