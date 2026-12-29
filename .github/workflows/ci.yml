@@ -67,6 +67,10 @@ jobs:
         env:
           NODE8P_SQL_FIXTURE_CONFIRMED: "true"
         run: npx tsx scripts/node8p-activity-query-benchmark.ts fixture
+      - name: NODE-8P Measurement candidate SQL and insert parity benchmark
+        env:
+          NODE8P_SQL_FIXTURE_CONFIRMED: "true"
+        run: npx tsx scripts/node8p-measurement-query-benchmark.ts fixture
       - name: NODE-8G operations health acceptance
         run: npm run test:node8g
       - name: NODE-8H deterministic release and rollback acceptance
