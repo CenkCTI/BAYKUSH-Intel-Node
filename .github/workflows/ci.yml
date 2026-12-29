@@ -63,6 +63,10 @@ jobs:
         run: |
           npx tsx scripts/test-node8p-integration.ts worker
           npx tsx scripts/test-node8p-integration.ts api
+      - name: NODE-8P activity candidate SQL parity and benchmark
+        env:
+          NODE8P_SQL_FIXTURE_CONFIRMED: "true"
+        run: npx tsx scripts/node8p-activity-query-benchmark.ts fixture
       - name: NODE-8G operations health acceptance
         run: npm run test:node8g
       - name: NODE-8H deterministic release and rollback acceptance

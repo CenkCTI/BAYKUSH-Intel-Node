@@ -279,8 +279,8 @@ async function drain(workerId: string): Promise<void> {
   for (let round = 0; round < 20; round += 1) {
     const before = telemetry.snapshot();
     const activity = await telemetry.measure("activity", () => processNode7ActivityBatch({ workerId, queueLimit: 1_000, processLimit: 1_000 }));
-    const convergence = await telemetry.measure("convergence", () => processNode7ConvergenceBatch({ workerId, queueLimit: 1_000, processLimit: 1_000 }));
-    const discovery = await telemetry.measure("discovery", () => processNode7DiscoveryBatch({ workerId, queueLimit: 1_000, processLimit: 1_000 }));
+    const convergence = await telemetry.measure("convergence", () => processNode7ConvergenceBatch({ workerId, queueLimit: 1_000, processLimit: 1_000, activityCandidateVariant: "bounded-receipts" }));
+    const discovery = await telemetry.measure("discovery", () => processNode7DiscoveryBatch({ workerId, queueLimit: 1_000, processLimit: 1_000, activityCandidateVariant: "bounded-receipts" }));
     const after = telemetry.snapshot();
     for (const [stage, result] of [["activity", activity], ["convergence", convergence], ["discovery", discovery]] as const) {
       const current = after.stages[stage], prior = before.stages[stage];

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import type { PoolClient } from "pg";
 import { pool, withTransaction } from "../db/pool.js";
 import { canonicalJsonStringify } from "../runtime/raw-record.js";
+import { activityCandidateSql, type ActivityCandidateVariant } from "./activity-candidate-sql.js";
 import {
   classifyNode7Convergence,
   type Node7FindingType,
@@ -22,22 +23,10 @@ interface PendingActivityRow {
   policy_revision_id: string;
 }
 
-export async function queuePendingConvergenceJobs(limit = 500): Promise<number> {
+export async function queuePendingConvergenceJobs(limit = 500, activityVariant: ActivityCandidateVariant = "legacy"): Promise<number> {
   if (!Number.isInteger(limit) || limit < 1 || limit > 5_000) throw new Error("Invalid NODE-7 convergence queue limit");
   const result = await pool.query<PendingActivityRow>(
-    `SELECT revision.id AS activity_revision_id,revision.entity_type,revision.entity_key,
-            revision.resolution,revision.bucket_start,revision.bucket_end,
-            policy.current_revision_id AS policy_revision_id
-     FROM entity_activity_bucket_heads head
-     JOIN entity_activity_bucket_revisions revision ON revision.id=head.current_revision_id
-     JOIN node7_derivation_policy_heads policy ON policy.policy_key='CONVERGENCE'
-     WHERE NOT EXISTS (
-       SELECT 1 FROM convergence_projection_receipts receipt
-       WHERE receipt.activity_bucket_revision_id=revision.id
-         AND receipt.policy_revision_id=policy.current_revision_id
-     )
-     ORDER BY revision.calculated_at,revision.id
-     LIMIT $1`,
+    activityCandidateSql("convergence", activityVariant),
     [limit],
   );
 
@@ -396,8 +385,9 @@ export async function processNode7ConvergenceBatch(input: {
   workerId: string;
   queueLimit?: number;
   processLimit?: number;
+  activityCandidateVariant?: ActivityCandidateVariant;
 }): Promise<{ queued: number; processed: number }> {
-  const queued = await queuePendingConvergenceJobs(input.queueLimit ?? 500);
+  const queued = await queuePendingConvergenceJobs(input.queueLimit ?? 500, input.activityCandidateVariant);
   const processLimit = input.processLimit ?? 100;
   if (!Number.isInteger(processLimit) || processLimit < 1 || processLimit > 1_000) throw new Error("Invalid NODE-7 convergence process limit");
   let processed = 0;

@@ -4,6 +4,7 @@ import type { PoolClient } from "pg";
 import { pool, withTransaction } from "../db/pool.js";
 import { canonicalJsonStringify } from "../runtime/raw-record.js";
 import { classifyNode7NoveltyBasis } from "./contracts.js";
+import { activityCandidateSql, type ActivityCandidateVariant } from "./activity-candidate-sql.js";
 
 function sha256(value: unknown): string {
   return createHash("sha256").update(canonicalJsonStringify(value)).digest("hex");
@@ -34,7 +35,7 @@ interface PendingActivityRow {
   policy_revision_id: string;
 }
 
-export async function queuePendingDiscoveryJobs(limit = 500): Promise<number> {
+export async function queuePendingDiscoveryJobs(limit = 500, activityVariant: ActivityCandidateVariant = "legacy"): Promise<number> {
   if (!Number.isInteger(limit) || limit < 1 || limit > 5_000) throw new Error("Invalid NODE-7 discovery queue limit");
   const history = await pool.query<PendingHistoryRow>(
     `SELECT revision.id AS history_revision_id,revision.entity_type,revision.entity_key,
@@ -54,20 +55,7 @@ export async function queuePendingDiscoveryJobs(limit = 500): Promise<number> {
   );
 
   const activity = await pool.query<PendingActivityRow>(
-    `SELECT revision.id AS activity_revision_id,revision.entity_type,revision.entity_key,
-            revision.resolution,revision.bucket_start,revision.bucket_end,
-            policy.current_revision_id AS policy_revision_id
-     FROM entity_activity_bucket_heads head
-     JOIN entity_activity_bucket_revisions revision ON revision.id=head.current_revision_id
-     JOIN node7_entity_capabilities capability
-       ON capability.entity_type=revision.entity_type AND capability.composition_enabled=true
-     JOIN node7_derivation_policy_heads policy ON policy.policy_key='DISCOVERY'
-     WHERE NOT EXISTS (
-       SELECT 1 FROM discovery_activity_projection_receipts receipt
-       WHERE receipt.activity_bucket_revision_id=revision.id
-         AND receipt.policy_revision_id=policy.current_revision_id
-     )
-     ORDER BY revision.calculated_at,revision.id LIMIT $1`,
+    activityCandidateSql("composition", activityVariant),
     [limit],
   );
 
@@ -322,8 +310,8 @@ export async function processNextDiscoveryJob(workerId:string):Promise<boolean>{
   return succeeded;
 }
 
-export async function processNode7DiscoveryBatch(input:{workerId:string;queueLimit?:number;processLimit?:number}):Promise<{queued:number;processed:number}>{
-  const queued=await queuePendingDiscoveryJobs(input.queueLimit??500);const processLimit=input.processLimit??100;
+export async function processNode7DiscoveryBatch(input:{workerId:string;queueLimit?:number;processLimit?:number;activityCandidateVariant?:ActivityCandidateVariant}):Promise<{queued:number;processed:number}>{
+  const queued=await queuePendingDiscoveryJobs(input.queueLimit??500,input.activityCandidateVariant);const processLimit=input.processLimit??100;
   if(!Number.isInteger(processLimit)||processLimit<1||processLimit>1_000)throw new Error("Invalid NODE-7 discovery process limit");
   let processed=0;for(let index=0;index<processLimit;index+=1){if(!(await processNextDiscoveryJob(input.workerId)))break;processed+=1;}
   return{queued,processed};
