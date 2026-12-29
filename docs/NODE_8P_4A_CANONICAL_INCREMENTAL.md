@@ -1,0 +1,5 @@
+# NODE-8P.4A — Canonical incremental primitive (staged)
+
+Added bounded UUID-based enqueue primitive and two unit tests. SQL retains enabled source, source scope, record-kind scope, active calculation and existing unique job identity. No historical anti-join needed for explicitly supplied IDs; ON CONFLICT DO NOTHING preserves existing jobs. Input cap 250, duplicate IDs normalized, empty batch no query. Returned row count is not proof of commit.
+
+Not wired into normalizer: current normalization transaction inserts canonical records and completes normalization job; role privileges for measurement writes must be verified before wiring. Avoid coupling collection availability to an unverified cross-role write. Next increment must choose authorized transactional handoff, test actual PostgreSQL parity against legacy, rollback, duplicate replay, disabled sources, calculation activation and concurrent reconciliation. Legacy discovery remains enabled. No migration, role grant, deployment or production change. CI pending; no local test execution claimed.
