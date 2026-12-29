@@ -17,9 +17,9 @@ async function persistHeartbeat(component: RuntimeComponent, metadata: Record<st
   );
 }
 
-export function startHeartbeatLoop(component: RuntimeComponent, metadata: Record<string, unknown> = {}): () => void {
+export function startHeartbeatLoop(component: RuntimeComponent, metadata: Record<string, unknown> | (() => Record<string, unknown>) = {}): () => void {
   let stopped = false;
-  const send = async () => { if (stopped) return; try { await persistHeartbeat(component, metadata); } catch (error) { console.error(`[${component}] heartbeat failed`, error); } };
+  const send = async () => { if (stopped) return; try { await persistHeartbeat(component, typeof metadata === "function" ? metadata() : metadata); } catch (error) { console.error(`[${component}] heartbeat failed`, error); } };
   void send(); const timer = setInterval(() => void send(), config.heartbeatIntervalMs); timer.unref();
   return () => { stopped = true; clearInterval(timer); };
 }

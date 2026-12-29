@@ -1,3 +1,4 @@
+import { observeHandledWorkerError } from "../../runtime/worker-telemetry.js";
 import type { PoolClient } from "pg";
 import { pool, withTransaction } from "../../db/pool.js";
 import { safeFailureMessage } from "../../runtime/failure.js";
@@ -637,7 +638,9 @@ export async function projectionTick(workerId: string): Promise<boolean> {
 
   const projector = measurementSourceProjectors.get(job.sourceKey);
   if (!projector) {
-    await persistFailure(job, workerId, new Error(`No NODE-3 projector for ${job.sourceKey}`));
+    const error = new Error(`No NODE-3 projector for ${job.sourceKey}`);
+    observeHandledWorkerError(error);
+    await persistFailure(job, workerId, error);
     return true;
   }
 
@@ -660,6 +663,7 @@ export async function projectionTick(workerId: string): Promise<boolean> {
       });
     }
   } catch (error) {
+      observeHandledWorkerError(error);
     await persistFailure(job, workerId, error);
   }
 

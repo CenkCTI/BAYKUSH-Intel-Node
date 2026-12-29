@@ -1,3 +1,4 @@
+import { observeHandledWorkerError } from "../../runtime/worker-telemetry.js";
 import { createHash } from "node:crypto";
 import type { PoolClient } from "pg";
 import { pool, withTransaction } from "../../db/pool.js";
@@ -229,6 +230,7 @@ export async function processNextGeographyJob(workerId: string): Promise<boolean
       await projectGeography(client, job);
       return true;
     } catch (error) {
+      observeHandledWorkerError(error);
       const message = error instanceof Error ? error.message.slice(0, 500) : "Unknown NODE-7 geography error";
       await client.query(
         `UPDATE node7_projection_jobs SET state='FAILED',lease_owner=NULL,lease_expires_at=NULL,

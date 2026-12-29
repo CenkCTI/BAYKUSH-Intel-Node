@@ -1,3 +1,4 @@
+import { observeHandledWorkerError } from "../runtime/worker-telemetry.js";
 import { createHash } from "node:crypto";
 import type { PoolClient } from "pg";
 import { pool, withTransaction } from "../db/pool.js";
@@ -380,6 +381,7 @@ export async function processNextActivityProjectionJob(workerId: string): Promis
       await recomputeActivityBucket(client, job);
       return true;
     } catch (error) {
+      observeHandledWorkerError(error);
       const message = error instanceof Error ? error.message.slice(0, 500) : "Unknown NODE-7 activity projection error";
       await client.query(
         `UPDATE node7_projection_jobs

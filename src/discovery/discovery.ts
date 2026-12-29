@@ -1,3 +1,4 @@
+import { observeHandledWorkerError } from "../runtime/worker-telemetry.js";
 import { createHash } from "node:crypto";
 import type { PoolClient } from "pg";
 import { pool, withTransaction } from "../db/pool.js";
@@ -305,6 +306,7 @@ export async function processNextDiscoveryJob(workerId:string):Promise<boolean>{
       await client.query(`UPDATE node7_projection_jobs SET state='SUCCEEDED',lease_owner=NULL,lease_expires_at=NULL,finished_at=now(),updated_at=now() WHERE id=$1`,[job.id]);
       return true;
     }catch(error){
+      observeHandledWorkerError(error);
       const message=error instanceof Error?error.message.slice(0,500):"Unknown NODE-7 discovery error";
       await client.query(`UPDATE node7_projection_jobs SET state='FAILED',lease_owner=NULL,lease_expires_at=NULL,available_at=now()+interval '30 seconds',failure_code='DISCOVERY_PROJECTION_FAILED',failure_message=$2,finished_at=now(),updated_at=now() WHERE id=$1`,[job.id,message]);
       return false;

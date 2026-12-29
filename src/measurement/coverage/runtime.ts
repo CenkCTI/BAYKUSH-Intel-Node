@@ -1,3 +1,4 @@
+import { observeHandledWorkerError } from "../../runtime/worker-telemetry.js";
 import type { PoolClient } from "pg";
 import { pool, withTransaction } from "../../db/pool.js";
 import { safeFailureMessage } from "../../runtime/failure.js";
@@ -456,6 +457,7 @@ export async function reconcileCoverageJobTick(workerId: string): Promise<boolea
   try {
     await persistCoverageJobSuccess(job, workerId);
   } catch (error) {
+      observeHandledWorkerError(error);
     await persistCoverageJobFailure(job, workerId, error);
   }
   return true;

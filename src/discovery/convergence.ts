@@ -1,3 +1,4 @@
+import { observeHandledWorkerError } from "../runtime/worker-telemetry.js";
 import { createHash } from "node:crypto";
 import type { PoolClient } from "pg";
 import { pool, withTransaction } from "../db/pool.js";
@@ -369,6 +370,7 @@ export async function processNextConvergenceJob(workerId: string): Promise<boole
       await recomputeConvergence(client, job);
       return true;
     } catch (error) {
+      observeHandledWorkerError(error);
       const message = error instanceof Error ? error.message.slice(0, 500) : "Unknown NODE-7 convergence error";
       await client.query(
         `UPDATE node7_projection_jobs

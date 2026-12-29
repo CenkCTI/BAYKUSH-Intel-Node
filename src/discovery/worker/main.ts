@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { startHeartbeatLoop } from "../../runtime/heartbeat.js";
+import { WorkerTelemetry } from "../../runtime/worker-telemetry.js";
 import { processNode7ActivityBatch } from "../activity.js";
 import { processNode7ConvergenceBatch } from "../convergence.js";
 import { processNode7DiscoveryBatch } from "../discovery.js";
@@ -8,7 +9,8 @@ import { processNode7GeographyBatch } from "../geography/runtime.js";
 const workerId = `node7-discovery-${process.pid}-${randomUUID()}`;
 const idleDelayMs = 2_000;
 const activeDelayMs = 250;
-const stopHeartbeat = startHeartbeatLoop("DISCOVERY_WORKER", { workerId });
+const telemetry = new WorkerTelemetry("DISCOVERY_WORKER");
+const stopHeartbeat = startHeartbeatLoop("DISCOVERY_WORKER", () => ({ workerId, performance: telemetry.snapshot() }));
 
 async function sleep(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
@@ -16,10 +18,10 @@ async function sleep(ms: number): Promise<void> {
 
 async function main(): Promise<void> {
   while (true) {
-    const activity = await processNode7ActivityBatch({ workerId, queueLimit: 500, processLimit: 100 });
-    const convergence = await processNode7ConvergenceBatch({ workerId, queueLimit: 500, processLimit: 100 });
-    const discovery = await processNode7DiscoveryBatch({ workerId, queueLimit: 500, processLimit: 100 });
-    const geography = await processNode7GeographyBatch({ workerId, queueLimit: 250, processLimit: 25 });
+    const activity = await telemetry.measure("activity", () => processNode7ActivityBatch({ workerId, queueLimit: 500, processLimit: 100 }));
+    const convergence = await telemetry.measure("convergence", () => processNode7ConvergenceBatch({ workerId, queueLimit: 500, processLimit: 100 }));
+    const discovery = await telemetry.measure("discovery", () => processNode7DiscoveryBatch({ workerId, queueLimit: 500, processLimit: 100 }));
+    const geography = await telemetry.measure("geography", () => processNode7GeographyBatch({ workerId, queueLimit: 250, processLimit: 25 }));
     const active = activity.queued > 0 || activity.processed > 0
       || convergence.queued > 0 || convergence.processed > 0
       || discovery.queued > 0 || discovery.processed > 0
