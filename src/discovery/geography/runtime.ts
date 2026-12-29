@@ -1,4 +1,4 @@
-import { observeHandledWorkerError, observeCommittedQueueTransition } from "../../runtime/worker-telemetry.js";
+import { observeHandledWorkerError, observeCommittedQueueTransition, observeCommittedClaim } from "../../runtime/worker-telemetry.js";
 import { createHash } from "node:crypto";
 import type { PoolClient } from "pg";
 import { pool, withTransaction } from "../../db/pool.js";
@@ -79,6 +79,7 @@ export async function queuePendingGeographyJobs(limit = 250): Promise<number> {
 }
 
 interface GeographyJobRow {
+  attempt_count: number;
   id: string;
   subject_type: string;
   subject_key: string;
@@ -99,7 +100,7 @@ async function claimGeographyJob(client: PoolClient, workerId: string): Promise<
          attempt_count=attempt_count+1,started_at=COALESCE(started_at,now()),updated_at=now(),
          failure_code=NULL,failure_message=NULL
      FROM candidate WHERE job.id=candidate.id
-     RETURNING job.id,job.subject_type,job.subject_key,job.policy_revision_id,job.trigger_entity_history_revision_id`,
+     RETURNING job.id,job.attempt_count,job.subject_type,job.subject_key,job.policy_revision_id,job.trigger_entity_history_revision_id`,
     [workerId],
   );
   return result.rows[0] ?? null;
@@ -224,9 +225,11 @@ async function projectGeography(client: PoolClient, job: GeographyJobRow): Promi
 
 export async function processNextGeographyJob(workerId: string): Promise<boolean> {
   if (!workerId.trim()) throw new Error("NODE-7 geography worker requires worker id");
+  let attemptCount: number | null = null;
   const succeeded = await withTransaction(async (client) => {
     const job = await claimGeographyJob(client, workerId);
     if (!job) return false;
+    attemptCount = job.attempt_count;
     try {
       await projectGeography(client, job);
       return true;
@@ -241,6 +244,7 @@ export async function processNextGeographyJob(workerId: string): Promise<boolean
       return false;
     }
   });
+  if (attemptCount !== null) observeCommittedClaim(attemptCount);
   if (succeeded) observeCommittedQueueTransition("committedSucceeded", 1);
   return succeeded;
 }

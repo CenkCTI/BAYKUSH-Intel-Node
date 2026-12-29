@@ -1,4 +1,4 @@
-import { observeHandledWorkerError, observeCommittedQueueTransition } from "../../runtime/worker-telemetry.js";
+import { observeHandledWorkerError, observeCommittedQueueTransition, observeCommittedClaim } from "../../runtime/worker-telemetry.js";
 import type { PoolClient } from "pg";
 import { pool, withTransaction } from "../../db/pool.js";
 import { safeFailureMessage } from "../../runtime/failure.js";
@@ -458,6 +458,7 @@ async function persistCoverageJobFailure(
 export async function reconcileCoverageJobTick(workerId: string): Promise<boolean> {
   const job = await claimCoverageJob(workerId);
   if (!job) return false;
+  observeCommittedClaim(job.attemptCount);
   try {
     await persistCoverageJobSuccess(job, workerId);
   } catch (error) {

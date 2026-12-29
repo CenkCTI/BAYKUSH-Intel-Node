@@ -92,7 +92,7 @@ export async function collectQueueSamples(query: QueryRows, cap = DEFAULT_QUEUE_
   return result;
 }
 
-type QueueCounters = { enqueued: number | null; completed: number | null };
+type QueueCounters = { enqueued: number | null; completed: number | null; claimed: number | null; retryClaims: number | null };
 type WorkerSample = {
   component: "MEASUREMENT" | "DISCOVERY_WORKER"; processEpoch: string;
   heartbeatAt: string; elapsedMs: number; queues: Record<string, QueueCounters>;
@@ -115,11 +115,13 @@ export function parseWorkerSample(row: Record<string, unknown>): WorkerSample | 
     queues[queue.id] = {
       enqueued: integer(object(stages[queue.arrivalStage]).committedEnqueued),
       completed: integer(object(stages[queue.completionStage]).committedSucceeded),
+      claimed: integer(object(stages[queue.completionStage]).committedClaims),
+      retryClaims: integer(object(stages[queue.completionStage]).committedRetryClaims),
     };
   }
   for (const queue of dirtyQueues) {
     if (queue.component !== component) continue;
-    queues[queue.id] = { enqueued: null, completed: integer(object(stages[queue.completionStage]).committedRemoved) };
+    queues[queue.id] = { enqueued: null, completed: integer(object(stages[queue.completionStage]).committedRemoved), claimed: null, retryClaims: null };
   }
   return { component, processEpoch: epoch, heartbeatAt, elapsedMs, queues };
 }
@@ -140,6 +142,12 @@ function rate(current: number | null, previous: unknown, seconds: number | null)
   return seconds !== null && current !== null && old !== null && current >= old ? (current - old) / seconds : null;
 }
 
+function retryShare(counters: QueueCounters, prior: Record<string, unknown>, seconds: number | null): number | null {
+  const claimed = rate(counters.claimed, prior.claimed, seconds);
+  const retry = rate(counters.retryClaims, prior.retryClaims, seconds);
+  return claimed !== null && claimed > 0 && retry !== null && retry <= claimed ? retry / claimed : null;
+}
+
 export function workerRates(workers: readonly WorkerSample[], previous: unknown) {
   const prior = object(previous);
   const candidates = prior.schemaVersion === "NODE8P_QUEUE_SNAPSHOT_V1" && Array.isArray(prior.workers) ? prior.workers.slice(0, WORKER_LIMIT).map(object) : [];
@@ -156,6 +164,9 @@ export function workerRates(workers: readonly WorkerSample[], previous: unknown)
       intervalSeconds: seconds,
       enqueuedPerSecond: rate(counters.enqueued, object(oldQueues[queue]).enqueued, seconds),
       completedPerSecond: rate(counters.completed, object(oldQueues[queue]).completed, seconds),
+      claimsPerSecond: rate(counters.claimed, object(oldQueues[queue]).claimed, seconds),
+      retryClaimsPerSecond: rate(counters.retryClaims, object(oldQueues[queue]).retryClaims, seconds),
+      retryShare: retryShare(counters, object(oldQueues[queue]), seconds),
     }));
   });
 }

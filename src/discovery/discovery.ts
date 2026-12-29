@@ -1,4 +1,4 @@
-import { observeHandledWorkerError, observeCommittedQueueTransition } from "../runtime/worker-telemetry.js";
+import { observeHandledWorkerError, observeCommittedQueueTransition, observeCommittedClaim } from "../runtime/worker-telemetry.js";
 import { createHash } from "node:crypto";
 import type { PoolClient } from "pg";
 import { pool, withTransaction } from "../db/pool.js";
@@ -105,6 +105,7 @@ export async function queuePendingDiscoveryJobs(limit = 500): Promise<number> {
 }
 
 interface DiscoveryJobRow {
+  attempt_count: number;
   id: string;
   subject_type: string;
   subject_key: string;
@@ -129,7 +130,7 @@ async function claimDiscoveryJob(client: PoolClient, workerId: string): Promise<
          attempt_count=attempt_count+1,started_at=COALESCE(started_at,now()),updated_at=now(),
          failure_code=NULL,failure_message=NULL
      FROM candidate WHERE job.id=candidate.id
-     RETURNING job.id,job.subject_type,job.subject_key,job.resolution,job.window_start,job.window_end,
+     RETURNING job.id,job.attempt_count,job.subject_type,job.subject_key,job.resolution,job.window_start,job.window_end,
                job.policy_revision_id,job.trigger_entity_history_revision_id,job.trigger_activity_bucket_revision_id`,
     [workerId],
   );
@@ -300,8 +301,10 @@ async function projectCompositionDiscovery(client: PoolClient, job: DiscoveryJob
 
 export async function processNextDiscoveryJob(workerId:string):Promise<boolean>{
   if(!workerId.trim())throw new Error("NODE-7 discovery worker requires a worker id");
+  let attemptCount: number | null = null;
   const succeeded = await withTransaction(async(client)=>{
-    const job=await claimDiscoveryJob(client,workerId);if(!job)return false;
+    const job=await claimDiscoveryJob(client,workerId);if (!job) return false;
+    attemptCount = job.attempt_count;
     try{
       if(job.trigger_entity_history_revision_id)await projectHistoryDiscovery(client,job);
       if(job.trigger_activity_bucket_revision_id)await projectCompositionDiscovery(client,job);
@@ -314,6 +317,7 @@ export async function processNextDiscoveryJob(workerId:string):Promise<boolean>{
       return false;
     }
   });
+  if (attemptCount !== null) observeCommittedClaim(attemptCount);
   if (succeeded) observeCommittedQueueTransition("committedSucceeded", 1);
   return succeeded;
 }

@@ -1,4 +1,4 @@
-import { observeHandledWorkerError, observeCommittedQueueTransition } from "../../runtime/worker-telemetry.js";
+import { observeHandledWorkerError, observeCommittedQueueTransition, observeCommittedClaim } from "../../runtime/worker-telemetry.js";
 import type { PoolClient } from "pg";
 import { pool, withTransaction } from "../../db/pool.js";
 import { safeFailureMessage } from "../../runtime/failure.js";
@@ -639,6 +639,7 @@ async function persistFailure(
 export async function projectionTick(workerId: string): Promise<boolean> {
   const job = await claimProjectionJob(workerId);
   if (!job) return false;
+  observeCommittedClaim(job.attemptCount);
 
   const projector = measurementSourceProjectors.get(job.sourceKey);
   if (!projector) {

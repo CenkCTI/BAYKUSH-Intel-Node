@@ -48,6 +48,8 @@ interface StageCounters {
   committedEnqueued: number;
   committedSucceeded: number;
   committedRemoved: number;
+  committedClaims: number;
+  committedRetryClaims: number;
   elapsedMsTotal: number;
   elapsedMsMax: number | null;
   elapsedMsLast: number | null;
@@ -60,6 +62,7 @@ function stageCounters(): StageCounters {
     started: 0, returned: 0, threw: 0,
     returnedUnits: 0, queuedUnits: 0, processedUnits: 0,
     committedEnqueued: 0, committedSucceeded: 0, committedRemoved: 0,
+    committedClaims: 0, committedRetryClaims: 0,
     elapsedMsTotal: 0, elapsedMsMax: null, elapsedMsLast: null,
     handledErrors: errorCounts(), escapedErrors: errorCounts(),
   };
@@ -79,6 +82,16 @@ export function observeHandledWorkerError(error: unknown): void {
 export function observeCommittedQueueTransition(kind: "committedEnqueued" | "committedSucceeded" | "committedRemoved", count: number): void {
   const observation = activeObservation.getStore();
   if (observation?.active) observation.counters[kind] += units(count);
+}
+
+// Observe only after the claim transaction resolves. A retry/reclaim is a
+// committed claim with attempt_count > 1, not necessarily a scheduled retry.
+export function observeCommittedClaim(attemptCount: number): void {
+  if (!Number.isSafeInteger(attemptCount) || attemptCount < 1) return;
+  const observation = activeObservation.getStore();
+  if (!observation?.active) return;
+  observation.counters.committedClaims++;
+  if (attemptCount > 1) observation.counters.committedRetryClaims++;
 }
 
 function units(value: number): number {

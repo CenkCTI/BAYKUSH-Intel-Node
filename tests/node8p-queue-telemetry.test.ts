@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "vitest";
 import { collectQueueSamples, collectWorkerSamples, parseWorkerSample, queueDepthChanges, workerRates, sampleCap } from "../src/runtime/queue-telemetry.js";
-import { observeCommittedQueueTransition, WorkerTelemetry } from "../src/runtime/worker-telemetry.js";
+import { observeCommittedQueueTransition, observeCommittedClaim, WorkerTelemetry } from "../src/runtime/worker-telemetry.js";
 
 const observedAt = new Date("2026-12-29T12:00:00Z");
 const epoch = "11111111-2222-4333-8444-555555555555";
@@ -49,12 +49,16 @@ test("committed counters retain earlier committed work even if later batch error
   await assert.rejects(telemetry.measure("activity", async () => {
     observeCommittedQueueTransition("committedEnqueued", 2);
     observeCommittedQueueTransition("committedSucceeded", 1);
+    observeCommittedClaim(1);
+    observeCommittedClaim(2);
     observeCommittedQueueTransition("committedSucceeded", -10);
     throw new Error("later job failed");
   }));
   const stage = telemetry.snapshot().stages.activity!;
   assert.equal(stage.committedEnqueued, 2);
   assert.equal(stage.committedSucceeded, 1);
+  assert.equal(stage.committedClaims, 2);
+  assert.equal(stage.committedRetryClaims, 1);
   assert.equal(stage.processedUnits, 0);
   assert.equal(stage.threw, 1);
 });
@@ -65,7 +69,7 @@ function worker(elapsed: number, enqueued: number, completed: number, processEpo
     telemetry: {
       schemaVersion: "NODE8P_WORKER_TELEMETRY_V1", component: "MEASUREMENT", processEpoch,
       elapsedSinceStartMs: elapsed,
-      stages: { discoverProjectionJobs: { committedEnqueued: enqueued }, projection: { committedSucceeded: completed }, aggregation: { committedRemoved: 5 } },
+      stages: { discoverProjectionJobs: { committedEnqueued: enqueued }, projection: { committedSucceeded: completed, committedClaims: enqueued, committedRetryClaims: completed }, aggregation: { committedRemoved: 5 } },
       rawSecret: "private",
     },
   })!;
@@ -78,6 +82,9 @@ test("rates use matching process epoch and monotonic interval; resets and missin
   assert.equal(projection.intervalSeconds, 2);
   assert.equal(projection.enqueuedPerSecond, 5);
   assert.equal(projection.completedPerSecond, 4);
+  assert.equal(projection.claimsPerSecond, 5);
+  assert.equal(projection.retryClaimsPerSecond, 4);
+  assert.equal(projection.retryShare, 0.8);
   assert.equal(rates.find((item) => item.queue === "measurementDirty")?.enqueuedPerSecond, null);
   assert.equal(workerRates([worker(3000, 20, 12, "11111111-2222-4333-8444-555555555556")], previous)[0]?.completedPerSecond, null);
   assert.equal(workerRates([worker(3000, 2, 1)], previous)[0]?.completedPerSecond, null);
@@ -91,6 +98,7 @@ test("older heartbeat fields and partial workers do not imply zero work", async 
   }};
   const sample = parseWorkerSample(row)!;
   assert.equal(sample.queues.measurementProjection?.completed, null);
+  assert.equal(sample.queues.measurementProjection?.retryClaims, null);
   const result = await collectWorkerSamples(async (sql) => {
     assert.ok(sql.includes("interval '60 seconds'"));
     return [row];

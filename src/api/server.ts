@@ -1,4 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { databasePerformanceSnapshot } from "../db/pool.js";
+import { ApiPerformanceTelemetry } from "./performance.js";
 import { handleComparisonApi } from "../measurement/comparison-api.js";
 import { handleMeasurementApi } from "../measurement/api.js";
 import { handleMeasurementProvenanceApi } from "../measurement/provenance-api.js";
@@ -62,6 +64,7 @@ function credentialsForServer(options: ApiServerOptions): readonly ApiCredential
 export function createApiServer(options: ApiServerOptions = {}) {
   const credentials = credentialsForServer(options);
   const rateLimiter = options.rateLimiter ?? new InMemoryApiRateLimiter();
+  const performance = new ApiPerformanceTelemetry();
 
   return createServer((request: IncomingMessage, response: ServerResponse) => {
     // Apply the Node API security boundary before any route-specific handler runs.
@@ -73,6 +76,7 @@ export function createApiServer(options: ApiServerOptions = {}) {
 
     const url = new URL(request.url ?? "/", "http://localhost");
     const id = requestId();
+    performance.observe(url.pathname, response);
 
     if (request.method === "GET" && url.pathname === "/v1/health") {
       void health(response, id);
@@ -107,6 +111,13 @@ export function createApiServer(options: ApiServerOptions = {}) {
         sendError(response, 429, "RATE_LIMITED", "Service credential rate limit exceeded", id);
         return;
       }
+    }
+
+    // This route passes the existing ops:read authentication, method and rate-limit
+    // boundary above. It reads only fixed-size process-local counters, not the DB.
+    if (url.pathname === "/v1/ops/performance") {
+      sendEnvelope(response, 200, { api: performance.snapshot(), databasePool: databasePerformanceSnapshot() }, id);
+      return;
     }
 
     void routeRequest(request, response, url, id).catch((error: unknown) => {

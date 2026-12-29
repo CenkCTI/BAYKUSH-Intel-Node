@@ -53,6 +53,10 @@ jobs:
         env:
           NODE8P_QUEUE_TEST_CONFIRMED: "true"
         run: npx tsx scripts/test-node8p-queues.ts
+      - name: NODE-8P read-only database baseline PostgreSQL acceptance
+        env:
+          NODE8P_QUEUE_TEST_CONFIRMED: "true"
+        run: npx tsx scripts/test-node8p-db-baseline.ts
       - name: NODE-8G operations health acceptance
         run: npm run test:node8g
       - name: NODE-8H deterministic release and rollback acceptance
