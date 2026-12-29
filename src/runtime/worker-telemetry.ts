@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
+import { LatencyHistogram } from "./performance-metrics.js";
 
 export const WORKER_STAGES = {
   MEASUREMENT: [
@@ -53,6 +54,7 @@ interface StageCounters {
   elapsedMsTotal: number;
   elapsedMsMax: number | null;
   elapsedMsLast: number | null;
+  latency: LatencyHistogram;
   handledErrors: ErrorCounts;
   escapedErrors: ErrorCounts;
 }
@@ -64,6 +66,7 @@ function stageCounters(): StageCounters {
     committedEnqueued: 0, committedSucceeded: 0, committedRemoved: 0,
     committedClaims: 0, committedRetryClaims: 0,
     elapsedMsTotal: 0, elapsedMsMax: null, elapsedMsLast: null,
+    latency: new LatencyHistogram(),
     handledErrors: errorCounts(), escapedErrors: errorCounts(),
   };
 }
@@ -131,6 +134,7 @@ export class WorkerTelemetry {
     } finally {
       observation.active = false;
       const elapsed = Math.max(0, this.clock() - started);
+      counters.latency.observe(elapsed);
       counters.elapsedMsTotal += elapsed;
       counters.elapsedMsMax = Math.max(counters.elapsedMsMax ?? 0, elapsed);
       counters.elapsedMsLast = elapsed;
@@ -148,6 +152,7 @@ export class WorkerTelemetry {
         stage,
         {
           ...counters,
+          latency: counters.latency.snapshot(),
           inFlight: counters.started - counters.returned - counters.threw,
           handledErrors: { ...counters.handledErrors },
           escapedErrors: { ...counters.escapedErrors },

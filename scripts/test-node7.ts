@@ -6,6 +6,7 @@ import { pool } from "../src/db/pool.js";
 import { processNode7ActivityBatch } from "../src/discovery/activity.js";
 import { processNode7ConvergenceBatch } from "../src/discovery/convergence.js";
 import { processNode7DiscoveryBatch } from "../src/discovery/discovery.js";
+import { WorkerTelemetry } from "../src/runtime/worker-telemetry.js";
 
 function sha(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -274,10 +275,22 @@ async function retractObservation(observationKey: string): Promise<void> {
 }
 
 async function drain(workerId: string): Promise<void> {
+  const telemetry = new WorkerTelemetry("DISCOVERY_WORKER");
   for (let round = 0; round < 20; round += 1) {
-    const activity = await processNode7ActivityBatch({ workerId, queueLimit: 1_000, processLimit: 1_000 });
-    const convergence = await processNode7ConvergenceBatch({ workerId, queueLimit: 1_000, processLimit: 1_000 });
-    const discovery = await processNode7DiscoveryBatch({ workerId, queueLimit: 1_000, processLimit: 1_000 });
+    const before = telemetry.snapshot();
+    const activity = await telemetry.measure("activity", () => processNode7ActivityBatch({ workerId, queueLimit: 1_000, processLimit: 1_000 }));
+    const convergence = await telemetry.measure("convergence", () => processNode7ConvergenceBatch({ workerId, queueLimit: 1_000, processLimit: 1_000 }));
+    const discovery = await telemetry.measure("discovery", () => processNode7DiscoveryBatch({ workerId, queueLimit: 1_000, processLimit: 1_000 }));
+    const after = telemetry.snapshot();
+    for (const [stage, result] of [["activity", activity], ["convergence", convergence], ["discovery", discovery]] as const) {
+      const current = after.stages[stage], prior = before.stages[stage];
+      assert.ok(current && prior);
+      assert.equal(current.committedEnqueued - prior.committedEnqueued, result.queued);
+      assert.equal(current.committedSucceeded - prior.committedSucceeded, result.processed);
+      assert.ok(current.committedClaims - prior.committedClaims >= result.processed);
+      assert.ok(current.committedRetryClaims <= current.committedClaims);
+      assert.equal(current.latency.count - prior.latency.count, 1);
+    }
     if (activity.queued + activity.processed + convergence.queued + convergence.processed + discovery.queued + discovery.processed === 0) return;
   }
   throw new Error("NODE-7 acceptance did not drain within bounded rounds");

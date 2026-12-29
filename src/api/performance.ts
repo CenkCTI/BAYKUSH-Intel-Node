@@ -17,7 +17,8 @@ const templated = [
   "/v1/techint/entities/:key/lineage", "/v1/techint/entities/:key/geography",
   "/v1/techint/entities/:key/infrastructure-context", "/v1/techint/provenance/measurement/:id",
 ] as const;
-const labels = [...exact, ...templated, "OTHER"] as const;
+export const API_PERFORMANCE_ROUTES = [...exact, ...templated, "OTHER"] as const;
+const labels = API_PERFORMANCE_ROUTES;
 type Route = typeof labels[number];
 const exactSet = new Set<string>(exact);
 
