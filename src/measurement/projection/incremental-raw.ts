@@ -1,3 +1,4 @@
+import type { PoolClient } from "pg";
 import { withTransaction } from "../../db/pool.js";
 import { observeCommittedQueueTransition } from "../../runtime/worker-telemetry.js";
 import { RAW_MEASUREMENT_KEYS, type ProjectionInsertExecutor } from "./candidate-sql.js";
@@ -31,11 +32,10 @@ export async function enqueueRawIdentities(query: ProjectionInsertExecutor, ids:
   return result.rowCount ?? 0;
 }
 
-export async function drainRawOutbox(limit = MAX_RAW_ENQUEUE_IDS): Promise<number> {
+export async function drainRawOutboxTransaction(client: PoolClient, limit: number): Promise<{processed:number;enqueued:number}> {
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_RAW_ENQUEUE_IDS) {
     throw new Error("Invalid raw outbox limit");
   }
-  const result = await withTransaction(async (client) => {
     const pending = await client.query<{ raw_record_id: string }>(
       `SELECT raw_record_id FROM raw_measurement_outbox
        WHERE processed_at IS NULL
@@ -49,7 +49,10 @@ export async function drainRawOutbox(limit = MAX_RAW_ENQUEUE_IDS): Promise<numbe
        WHERE raw_record_id=ANY($1::uuid[]) AND processed_at IS NULL`, [ids]);
     if (acknowledged.rowCount !== ids.length) throw new Error("Raw outbox acknowledgement mismatch");
     return { processed: ids.length, enqueued };
-  });
+}
+
+export async function drainRawOutbox(limit = MAX_RAW_ENQUEUE_IDS): Promise<number> {
+  const result = await withTransaction(client => drainRawOutboxTransaction(client,limit));
   observeCommittedQueueTransition("committedEnqueued", result.enqueued);
   return result.processed;
 }
