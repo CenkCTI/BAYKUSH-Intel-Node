@@ -8,8 +8,17 @@ Compare legacy-only, dual-path, and incremental-only candidates on identical res
 ## Evidence
 Record elapsed time, rows scanned/returned, shared buffer hits/reads, temporary blocks, queue age, committed throughput, transaction duration, lock waits and deadlocks. Alternate variants and report sample count and median/tail latency; do not infer production SLA from synthetic data. Compare exact job identities, active fact identities and values, revision provenance, receipts, dirty buckets and source checkpoints. No missing or duplicate logical output is acceptable.
 
+## NODE-8P.4C.6K.4 — Concurrent facts and dirty buckets
+
+Run `npm run test:node3` with `NODE3_ACCEPTANCE_CONFIRMED=true` only in a freshly migrated disposable PostgreSQL 16 acceptance database with the preceding CI fixtures, at least three connections and no other workers. Synthetic history, facts and aggregates commit. The test requires an empty dirty queue, checks its exact contents before invoking the global aggregator and fails on unexpected keys or revisions. Leave the final invariant audit enabled.
+
+- A committed outbox row must be skipped while locked and become claimable after rollback. Two independent consumers must acknowledge distinct eligible events, preserve their inputs and receipts, and find no work on replay.
+- The controlled `NODE8P_NOVELTY_LOCK_PROBE` holds one transaction open until PostgreSQL confirms the second is waiting on its dirty bucket upsert. Both transactions roll back. The observed wait is a lower bound for this forced case only.
+- Each `NODE8P_NOVELTY_CONCURRENT_FACT` sample times two drains through independent commits. After one warm-up per case, six paired rounds alternate order. Shared UTC dates yield three dirty keys at revision two. Separate UTC dates yield six at revision one. The real aggregation worker must settle each expected key with the correct distinct value and input count, leaving zero dirty rows. Setup, verification, the probe and aggregation are outside the timed interval.
+- Compare medians and paired differences by scope. Different upsert paths and scheduling affect elapsed time, so differences alone cannot quantify time spent waiting for locks.
+
 ## Open gates
-- Actual concurrent novelty consumers and registry activation, history writer/outbox integration, multi-entity lock ordering and stale joined revision risk.
+- Concurrent registry changes during processing, history writer/outbox integration, multi-entity lock ordering and stale joined revision risk.
 - Coverage terminal insert/reopen behavior and actual role permissions.
 - Separate incremental stage telemetry and failure isolation; current novelty stages share a metric.
 - Historical reconciliation keyset plan and missing-calculation starvation.

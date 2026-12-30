@@ -1,0 +1,178 @@
+import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
+import type { PoolClient } from "pg";
+import { pool } from "../src/db/pool.js";
+import { aggregationQueueDepth, aggregationTick } from "../src/measurement/aggregation/engine.js";
+import { drainNoveltyOutboxTransaction } from "../src/measurement/entities/novelty.js";
+
+const measurement = "ioc.threatfox.first_seen_indicators";
+const granularities = ["FIVE_MINUTES", "HOUR", "DAY"];
+
+async function seedPair(client: PoolClient, times: Date[]) {
+  await client.query("BEGIN");
+  const fixtures = await client.query<{ id: string }>(`
+    INSERT INTO entity_history_revisions(entity_key,entity_type,revision_number,first_seen_time,last_seen_time,
+      first_source_definition_id,last_source_definition_id,observation_count,source_count,revision_acquisition_basis,input_fingerprint)
+    SELECT 'node8p-concurrent-fact-'||gen_random_uuid()::text||'.invalid','DOMAIN',1,t.instant,t.instant,
+      s.id,s.id,1,1,'LIVE_INCREMENTAL',repeat('d',64)
+    FROM source_definitions s CROSS JOIN unnest($1::timestamptz[]) AS t(instant)
+    WHERE s.source_key='THREATFOX' RETURNING id`, [times]);
+  const ids = fixtures.rows.map(row => row.id);
+  assert.equal(ids.length, 2);
+  await client.query(`
+    INSERT INTO entity_history_heads(entity_key,entity_type,current_revision_id,first_seen_time,first_seen_date,
+      last_seen_time,last_seen_date,first_source_definition_id,last_source_definition_id,observation_count,
+      source_count,revision_acquisition_basis)
+    SELECT entity_key,entity_type,id,first_seen_time,first_seen_date,last_seen_time,last_seen_date,
+      first_source_definition_id,last_source_definition_id,observation_count,source_count,revision_acquisition_basis
+    FROM entity_history_revisions WHERE id=ANY($1::uuid[])`, [ids]);
+  await client.query("INSERT INTO entity_novelty_outbox(entity_history_revision_id) SELECT unnest($1::uuid[])", [ids]);
+  await client.query("COMMIT");
+  return ids;
+}
+
+async function beginWorker(client: PoolClient) {
+  await client.query("BEGIN");
+  await client.query("SET LOCAL statement_timeout='10s'");
+  await client.query("SET LOCAL lock_timeout='2s'");
+}
+
+// Deliberately hold the first transaction open. This diagnostic is rolled back
+// and excluded from all normal timings. The sampled wait is only a lower bound.
+async function probeLock(observer: PoolClient, owner: PoolClient, waiter: PoolClient) {
+  const pid = async (client: PoolClient) => (await client.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+  const pids = await Promise.all([pid(owner), pid(waiter)]);
+  await Promise.all([beginWorker(owner), beginWorker(waiter)]);
+  assert.equal(await drainNoveltyOutboxTransaction(owner, 1), 1);
+  const pending = Promise.allSettled([drainNoveltyOutboxTransaction(waiter, 1)]);
+  let sample;
+  try {
+    const deadline = performance.now() + 1500;
+    do {
+      const locks = await observer.query<{ locktype: string; observedMs: number }>(`
+        SELECT locktype, (extract(epoch FROM clock_timestamp()-waitstart)*1000)::float8 AS "observedMs"
+        FROM pg_locks WHERE pid=$2::int AND NOT granted AND waitstart IS NOT NULL
+          AND $1::int=ANY(pg_blocking_pids($2::int))`, pids);
+      sample = locks.rows[0];
+      if (sample) break;
+      await delay(2);
+    } while (performance.now() < deadline);
+    assert.ok(sample, "expected the second worker to wait on the first");
+    const active = await observer.query(`
+      SELECT 1 FROM pg_stat_activity WHERE pid=$1 AND wait_event_type='Lock'
+        AND query ILIKE '%INSERT INTO measurement_dirty_buckets%'`, [pids[1]]);
+    assert.equal(active.rowCount, 1, "lock must be on the dirty bucket upsert");
+  } finally {
+    await owner.query("ROLLBACK");
+    const [result] = await pending;
+    await waiter.query("ROLLBACK");
+    if (result.status === "rejected") throw result.reason;
+    assert.equal(result.value, 1);
+  }
+  console.log("NODE8P_NOVELTY_LOCK_PROBE " + JSON.stringify({ scope: "forced-shared-bucket-rollback", ...sample }));
+}
+
+async function commitOne(client: PoolClient) {
+  try {
+    assert.equal(await drainNoveltyOutboxTransaction(client, 1), 1);
+    // Each worker must be able to release its locks without waiting for its peer.
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw error;
+  }
+}
+
+async function runPair(times: Date[], probe: boolean) {
+  const guard = await pool.connect();
+  const a = await pool.connect();
+  const b = await pool.connect();
+  try {
+    await guard.query("BEGIN");
+    await guard.query("SET LOCAL statement_timeout='30s'");
+    await guard.query("SELECT entity_history_revision_id FROM entity_novelty_outbox WHERE processed_at IS NULL FOR UPDATE");
+    const ids = await seedPair(a, times);
+    if (probe) await probeLock(guard, a, b);
+    await Promise.all([beginWorker(a), beginWorker(b)]);
+    const start = performance.now();
+    const results = await Promise.allSettled([commitOne(a), commitOne(b)]);
+    const elapsedMs = performance.now() - start;
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+
+    const facts = await a.query<{ id: string; fact_id: string }>(`
+      SELECT e.id, f.id AS fact_id FROM entity_history_revisions e
+      JOIN entity_novelty_outbox o ON o.entity_history_revision_id=e.id AND o.processed_at IS NOT NULL
+      JOIN entity_history_measurement_receipts r ON r.entity_history_revision_id=e.id
+      JOIN measurement_definition_heads d ON d.active_calculation_id=r.measurement_calculation_id
+      JOIN measurement_fact_inputs i ON i.entity_history_revision_id=e.id AND i.input_role='ENTITY_HISTORY'
+      JOIN measurement_facts f ON f.id=i.measurement_fact_id AND f.measurement_calculation_id=r.measurement_calculation_id
+      JOIN measurement_fact_heads h ON h.current_fact_id=f.id AND h.fact_state='ACTIVE'
+      WHERE d.measurement_key=$1 AND e.id=ANY($2::uuid[]) AND f.entity_key=e.entity_key
+        AND f.numeric_value=1 AND f.event_time=e.first_seen_time`, [measurement, ids]);
+    assert.deepEqual(facts.rows.map(row => row.id).sort(), [...ids].sort());
+    assert.equal(new Set(facts.rows.map(row => row.fact_id)).size, 2);
+    assert.equal((await a.query("SELECT 1 FROM measurement_fact_inputs WHERE entity_history_revision_id=ANY($1::uuid[])", [ids])).rowCount, 2);
+    await a.query("BEGIN");
+    assert.equal(await drainNoveltyOutboxTransaction(a, 1), 0);
+    await a.query("ROLLBACK");
+    return elapsedMs;
+  } finally {
+    for (const connection of [a, b, guard]) {
+      await connection.query("ROLLBACK").catch(() => {});
+      connection.release();
+    }
+  }
+}
+
+// Only run against the disposable acceptance database. The global aggregator
+// must see exactly this pair's keys and revisions before it is allowed to work.
+async function aggregatePair(calculation: string, days: Date[]) {
+  const count = 2 / days.length;
+  const expected = days.flatMap(day => granularities.map(g => [calculation, g, day.toISOString(), "GLOBAL", count]));
+  type Bucket = { calc: string; granularity: string; start: Date; scope: string; n: number };
+  const keys = (rows: Bucket[]) => rows.map(row => [row.calc, row.granularity, row.start.toISOString(), row.scope, row.n]);
+  const dirty = await pool.query<Bucket>(`
+    SELECT measurement_calculation_id AS calc, granularity, bucket_start AS start, scope_key AS scope,
+      dirty_revision::int AS n FROM measurement_dirty_buckets`);
+  assert.deepEqual(keys(dirty.rows).sort(), expected.sort(), "unexpected dirty bucket identity or revision");
+  for (let i = 0; i < expected.length; i++) {
+    assert.equal(await aggregationTick("node8p-concurrent-fact"), true);
+  }
+  const remaining = await aggregationQueueDepth();
+  assert.equal(remaining, 0, "dirty buckets remain after aggregation");
+  const settled = await pool.query<Bucket>(`
+    SELECT h.measurement_calculation_id AS calc, h.granularity, h.bucket_start AS start, h.scope_key AS scope,
+      r.input_fact_count AS n
+    FROM measurement_bucket_heads h JOIN measurement_bucket_revisions r ON r.id=h.current_revision_id
+    WHERE h.measurement_calculation_id=$1 AND h.bucket_start=ANY($2::timestamptz[])
+      AND r.value_numeric=r.input_fact_count AND r.bucket_state='SETTLED'`, [calculation, days]);
+  assert.deepEqual(keys(settled.rows).sort(), expected, "missing or incorrect aggregate");
+  return { buckets: settled.rows.length, remaining };
+}
+
+export async function testConcurrentNoveltyFacts() {
+  assert.equal(process.env.NODE3_ACCEPTANCE_CONFIRMED, "true");
+  assert.equal(await aggregationQueueDepth(), 0, "concurrency acceptance requires an empty dirty queue");
+  const definition = await pool.query<{ active_calculation_id: string }>(
+    "SELECT active_calculation_id FROM measurement_definition_heads WHERE measurement_key=$1", [measurement]);
+  const calculation = definition.rows[0]?.active_calculation_id;
+  assert.ok(calculation);
+  // UTC midnight aligns all three granularities. Use fresh dates for every pair.
+  let day = 1;
+  const nextDay = () => new Date(Date.UTC(2025, 0, day++));
+  const rounds = 6;
+  for (let round = 0; round <= rounds; round++) {
+    for (const shared of round % 2 === 0 ? [true, false] : [false, true]) {
+      const first = nextDay();
+      const days = shared ? [first] : [first, nextDay()];
+      const times = shared ? [first, first] : days;
+      const elapsedMs = await runPair(times, shared && round === 0);
+      const lifecycle = await aggregatePair(calculation, days);
+      if (round === 0) continue;
+      const scope = shared ? "eligible-shared-bucket-commit" : "eligible-disjoint-bucket-commit";
+      console.log("NODE8P_NOVELTY_CONCURRENT_FACT " + JSON.stringify({
+        workers: 2, batch: 1, processed: 2, elapsedMs, scope, round, ...lifecycle,
+      }));
+    }
+  }
+}
