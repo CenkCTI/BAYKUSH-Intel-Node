@@ -113,6 +113,65 @@ async function probeHistoryWriter(observer: PoolClient, writer: PoolClient, cons
   console.log("NODE8P_NOVELTY_HISTORY_LOCK "+JSON.stringify({scope:"synthetic-writer-rollback",blocked:true,consumerRollback:true}));
 }
 
+// A committed head replacement must make the old outbox event obsolete.
+async function testCommittedHistoryReplacement(calculation: string, day: Date) {
+  const guard=await pool.connect();
+  const writer=await pool.connect();
+  const consumer=await pool.connect();
+  try {
+    await guard.query("BEGIN");
+    await guard.query("SELECT entity_history_revision_id FROM entity_novelty_outbox WHERE processed_at IS NULL FOR UPDATE");
+    const [old]=await seedPair(writer,[day]);
+    assert.ok(old);
+    await beginWorker(writer);
+    await beginWorker(consumer);
+    assert.equal((await writer.query("SELECT 1 FROM entity_history_heads WHERE current_revision_id=$1 FOR UPDATE",[old])).rowCount,1);
+    const replacement=await writer.query<{id:string}>(`
+      INSERT INTO entity_history_revisions(entity_key,entity_type,revision_number,first_seen_time,last_seen_time,
+        first_source_definition_id,last_source_definition_id,observation_count,source_count,revision_acquisition_basis,input_fingerprint,supersedes_id)
+      SELECT entity_key,entity_type,revision_number+1,first_seen_time,last_seen_time,first_source_definition_id,
+        last_source_definition_id,observation_count,source_count,revision_acquisition_basis,repeat('e',64),id
+      FROM entity_history_revisions WHERE id=$1 RETURNING id`,[old]);
+    const next=replacement.rows[0]?.id;
+    assert.ok(next);
+    await writer.query("UPDATE entity_history_heads SET current_revision_id=$2 WHERE current_revision_id=$1",[old,next]);
+    await writer.query("INSERT INTO entity_novelty_outbox(entity_history_revision_id) VALUES ($1)",[next]);
+    const pids=await Promise.all([writer,consumer].map(async c=>(await c.query("SELECT pg_backend_pid() AS pid")).rows[0].pid));
+    const pending=Promise.allSettled([drainNoveltyOutboxTransaction(consumer,1,true)]);
+    let blocked=false;
+    try {
+      const deadline=performance.now()+1500;
+      do {
+        const result=await guard.query(`SELECT 1 FROM pg_stat_activity WHERE pid=$2::int
+          AND $1::int=ANY(pg_blocking_pids($2::int))
+          AND query ILIKE '%SELECT current_revision_id FROM entity_history_heads%'`,pids);
+        if(result.rowCount){blocked=true;break;}
+        await delay(2);
+      } while(performance.now()<deadline);
+      assert.ok(blocked);
+      await writer.query("COMMIT");
+    } finally {
+      await writer.query("ROLLBACK");
+      const [result]=await pending;
+      if(result.status==="rejected") throw result.reason;
+      assert.equal(result.value,1);
+    }
+    await consumer.query("COMMIT");
+    assert.equal((await guard.query("SELECT 1 FROM entity_history_measurement_receipts WHERE entity_history_revision_id=$1",[old])).rowCount,0);
+    assert.equal((await guard.query("SELECT 1 FROM measurement_fact_inputs WHERE entity_history_revision_id=$1",[old])).rowCount,0);
+    assert.equal((await guard.query("SELECT 1 FROM entity_novelty_outbox WHERE entity_history_revision_id=$1 AND processed_at IS NOT NULL",[old])).rowCount,1);
+    await beginWorker(consumer);
+    await commitOne(consumer,1,true);
+    assert.equal((await guard.query("SELECT 1 FROM entity_history_measurement_receipts WHERE entity_history_revision_id=$1 AND measurement_calculation_id=$2",[next,calculation])).rowCount,1);
+    assert.equal((await guard.query("SELECT 1 FROM measurement_fact_inputs WHERE entity_history_revision_id=$1",[next])).rowCount,1);
+    assert.equal((await guard.query("SELECT 1 FROM entity_novelty_outbox WHERE entity_history_revision_id=$1 AND processed_at IS NOT NULL",[next])).rowCount,1);
+    console.log("NODE8P_NOVELTY_STALE_REVISION "+JSON.stringify({blocked,oldReceipt:0,newReceipt:1}));
+  } finally {
+    for(const c of [consumer,writer,guard]) {await c.query("ROLLBACK").catch(()=>{});c.release();}
+  }
+  await aggregatePair(calculation,[day],1);
+}
+
 async function commitOne(client: PoolClient, batch: number, coalesce: boolean) {
   try {
     assert.equal(await drainNoveltyOutboxTransaction(client, batch, coalesce), batch);
@@ -291,6 +350,7 @@ export async function testConcurrentNoveltyFacts() {
   // UTC midnight aligns all three granularities. Use fresh dates for every pair.
   let day = 1;
   const nextDay = () => new Date(Date.UTC(2025, 0, day++));
+  await testCommittedHistoryReplacement(calculation,nextDay());
   const rounds = 6;
   for (let round = 0; round <= rounds; round++) {
     for (const shared of round % 2 === 0 ? [true, false] : [false, true]) {
