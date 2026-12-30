@@ -1,3 +1,4 @@
+import { drainNoveltyOutboxTransaction } from "../src/measurement/entities/novelty.js";
 import assert from "node:assert/strict";
 import { enqueueCanonicalIdentities } from "../src/measurement/projection/incremental-canonical.js";
 import { enqueueRawIdentities, drainRawOutboxTransaction } from "../src/measurement/projection/incremental-raw.js";
@@ -135,6 +136,35 @@ async function run(): Promise<void> {
 
 
 
+
+    // Isolate an existing obsolete revision event in the rolled-back acceptance transaction.
+    await client.query("SAVEPOINT node8p_novelty");
+    const obsolete = await client.query<{id:string}>(`
+      SELECT r.id FROM entity_history_revisions r
+      WHERE NOT EXISTS (SELECT 1 FROM entity_history_heads h WHERE h.current_revision_id=r.id)
+      ORDER BY r.id LIMIT 1`);
+    if (obsolete.rows[0]) {
+      const id = obsolete.rows[0].id;
+      await client.query("UPDATE entity_novelty_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE processed_at IS NULL");
+      await client.query(`INSERT INTO entity_novelty_outbox(entity_history_revision_id) VALUES ($1)
+        ON CONFLICT (entity_history_revision_id) DO UPDATE SET processed_at=NULL`, [id]);
+      await client.query("SAVEPOINT node8p_novelty_drain");
+      assert.equal(await drainNoveltyOutboxTransaction(client, 1), 1);
+      assert.equal(await drainNoveltyOutboxTransaction(client, 1), 0);
+      await assert.rejects(client.query("SELECT 1/0"));
+      await client.query("ROLLBACK TO SAVEPOINT node8p_novelty_drain");
+      const pending = await client.query("SELECT 1 FROM entity_novelty_outbox WHERE entity_history_revision_id=$1 AND processed_at IS NULL", [id]);
+      assert.equal(pending.rowCount, 1);
+      assert.equal(await drainNoveltyOutboxTransaction(client, 1), 1);
+      checks.push({check:"novelty-obsolete-replay-ack-rollback",accepted:true});
+    } else {
+      console.log("NODE8P novelty obsolete fixture unavailable; replay acceptance not exercised");
+    }
+    await client.query("ROLLBACK TO SAVEPOINT node8p_novelty");
+    await client.query("RELEASE SAVEPOINT node8p_novelty");
+    await assert.rejects(drainNoveltyOutboxTransaction(client, 0), /Invalid novelty/);
+    await assert.rejects(drainNoveltyOutboxTransaction(client, 101), /Invalid novelty/);
+    checks.push({check:"novelty-batch-boundaries",accepted:true});
 
     const first = makeCandidate({
       measurementKey: "internal.synthetic.events",
