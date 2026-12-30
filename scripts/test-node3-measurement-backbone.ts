@@ -102,11 +102,11 @@ async function run(): Promise<void> {
     const rawExpected = await client.query(`SELECT * FROM (${scopedRaw}) AS candidates(calculation_id,target_kind,raw_id,source_id,projector_key,state)`, [[...RAW_MEASUREMENT_KEYS],5000,rawIds]);
     assert.ok(rawExpected.rowCount, "RAW parity requires missing jobs");
     assert.equal(new Set(rawExpected.rows.map(row => row.source_id)).size,2,"both providers must produce candidates");
-    await client.query("SAVEPOINT node8p_raw_atomicity");
     await client.query("INSERT INTO raw_measurement_outbox(raw_record_id) SELECT unnest($1::uuid[]) ON CONFLICT DO NOTHING",[rawIds]);
     const pendingBefore = await client.query<{raw_record_id:string}>("SELECT raw_record_id FROM raw_measurement_outbox WHERE raw_record_id=ANY($1::uuid[]) AND processed_at IS NULL",[rawIds]);
     assert.ok(pendingBefore.rows.length > 0);
     const pendingIds = pendingBefore.rows.map(row=>row.raw_record_id);
+    await client.query("SAVEPOINT node8p_raw_atomicity");
     assert.equal(await enqueueRawIdentities((sql, values) => client.query(sql, values), rawIds), rawExpected.rowCount);
     const ack = await client.query("UPDATE raw_measurement_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE raw_record_id=ANY($1::uuid[]) AND processed_at IS NULL",[pendingIds]);
     assert.equal(ack.rowCount,pendingIds.length);
@@ -115,6 +115,8 @@ async function run(): Promise<void> {
     await client.query("RELEASE SAVEPOINT node8p_raw_atomicity");
     const afterFailure = await client.query(`SELECT * FROM (${scopedRaw}) AS candidates(calculation_id,target_kind,raw_id,source_id,projector_key,state)`, [[...RAW_MEASUREMENT_KEYS],5000,rawIds]);
     assert.equal(afterFailure.rowCount,rawExpected.rowCount,"failed acknowledgement must roll back projection jobs");
+    const pendingAfter = await client.query("SELECT raw_record_id FROM raw_measurement_outbox WHERE raw_record_id=ANY($1::uuid[]) AND processed_at IS NULL",[pendingIds]);
+    assert.equal(pendingAfter.rowCount,pendingIds.length,"failed transaction must restore every pending acknowledgement");
     checks.push({check:"incremental-raw-job-ack-rollback",accepted:true});
     assert.equal(await enqueueRawIdentities((sql, values) => client.query(sql, values), rawIds), rawExpected.rowCount);
     const rawActual = await client.query(`SELECT measurement_calculation_id AS calculation_id,target_kind,raw_record_id AS raw_id,source_definition_id AS source_id,projector_key,state FROM measurement_projection_jobs WHERE raw_record_id=ANY($1::uuid[])`, [rawIds]);
