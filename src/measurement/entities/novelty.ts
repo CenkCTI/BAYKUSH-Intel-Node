@@ -149,6 +149,11 @@ export async function drainNoveltyOutboxTransaction(client: PoolClient, limit: n
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
     throw new Error("Invalid novelty outbox batch limit");
   }
+  // Acquire calculation locks before event and history locks.
+  await client.query(`
+    SELECT measurement_key FROM measurement_definition_heads
+    WHERE measurement_key IN ('ioc.threatfox.first_seen_indicators','malware.malwarebazaar.first_seen_hashes')
+    ORDER BY measurement_key FOR SHARE`);
   const claimed = await client.query<{entity_history_revision_id: string}>(`
     SELECT entity_history_revision_id FROM entity_novelty_outbox
     WHERE processed_at IS NULL
@@ -204,7 +209,7 @@ export async function drainNoveltyOutboxTransaction(client: PoolClient, limit: n
         if (!row.calculation_id) continue;
         const active = await client.query(`
           SELECT active_calculation_id FROM measurement_definition_heads
-          WHERE measurement_key=$1 AND active_calculation_id=$2 FOR SHARE`,
+          WHERE measurement_key=$1 AND active_calculation_id=$2`,
           [row.measurement_key, row.calculation_id]);
         if (!active.rowCount) continue;
         const receipt = await client.query(`
