@@ -84,9 +84,27 @@ export async function syncNoveltyFacts(limit = 100): Promise<number> {
   for (const row of rows.rows) {
     if (!row.measurement_key || !row.calculation_id) continue;
 
-    await withTransaction(client => applyNoveltyRow(client, row));
+    const applied = await withTransaction(async client => {
+      const active = await client.query(`
+        SELECT 1 FROM measurement_definition_heads
+        WHERE measurement_key=$1 AND active_calculation_id=$2 FOR SHARE`,
+        [row.measurement_key, row.calculation_id]);
+      if (!active.rowCount) return false;
+      const current = await client.query(`
+        SELECT 1 FROM entity_history_heads
+        WHERE entity_type=$1 AND entity_key=$2 AND current_revision_id=$3 FOR UPDATE`,
+        [row.entity_type, row.entity_key, row.history_revision_id]);
+      if (!current.rowCount) return false;
+      const receipt = await client.query(`
+        SELECT 1 FROM entity_history_measurement_receipts
+        WHERE entity_history_revision_id=$1 AND measurement_calculation_id=$2`,
+        [row.history_revision_id, row.calculation_id]);
+      if (receipt.rowCount) return false;
+      await applyNoveltyRow(client, row);
+      return true;
+    });
 
-    processed += 1;
+    if (applied) processed += 1;
   }
 
   return processed;
