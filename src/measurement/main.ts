@@ -6,6 +6,7 @@ import { aggregationTick } from "./aggregation/engine.js";
 import { measurementConfig } from "./config.js";
 import { coverageAggregationTick, discoverCoverageBuckets, discoverCoverageJobs, reconcileCoverageJobTick } from "./coverage/runtime.js";
 import { syncNoveltyFacts } from "./entities/novelty.js";
+import { drainCanonicalOutbox, MAX_CANONICAL_ENQUEUE_IDS } from "./projection/incremental-canonical.js";
 import { discoverProjectionJobs, projectionTick } from "./projection/runtime.js";
 import { syncMeasurementRegistry } from "./registry.js";
 import { routingMeasurementTick } from "./routing.js";
@@ -36,6 +37,7 @@ async function measurementLoop(): Promise<void> {
       continue;
     }
     try {
+      const drainedCanonical = await drainCanonicalOutbox(Math.min(measurementConfig.discoveryBatch, MAX_CANONICAL_ENQUEUE_IDS));
       const discoveredCoverageJobs = await telemetry.measure("discoverCoverageJobs", () => discoverCoverageJobs(measurementConfig.discoveryBatch));
       const discoveredProjectionJobs = await telemetry.measure("discoverProjectionJobs", () => discoverProjectionJobs(measurementConfig.discoveryBatch));
       const discoveredCoverageBuckets = await telemetry.measure("discoverCoverageBuckets", () => discoverCoverageBuckets(new Date(), measurementConfig.discoveryBatch));
@@ -45,7 +47,7 @@ async function measurementLoop(): Promise<void> {
       const routing = await telemetry.measure("routing", () => drainTicks(measurementConfig.aggregationBatch, () => routingMeasurementTick()));
       const coverageBuckets = await telemetry.measure("coverageAggregation", () => drainTicks(measurementConfig.coverageBatch, () => coverageAggregationTick(config.instanceId)));
       const aggregates = await telemetry.measure("aggregation", () => drainTicks(measurementConfig.aggregationBatch, () => aggregationTick(config.instanceId)));
-      const didWork = discoveredCoverageJobs + discoveredProjectionJobs + discoveredCoverageBuckets
+      const didWork = drainedCanonical + discoveredCoverageJobs + discoveredProjectionJobs + discoveredCoverageBuckets
         + reconciledRuns + projected + novelty + routing + coverageBuckets + aggregates;
       if (didWork === 0) await sleep(measurementConfig.tickMs);
     } catch (error) {
