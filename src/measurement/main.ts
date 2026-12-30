@@ -5,6 +5,7 @@ import { WorkerTelemetry } from "../runtime/worker-telemetry.js";
 import { aggregationTick } from "./aggregation/engine.js";
 import { measurementConfig } from "./config.js";
 import { coverageAggregationTick, discoverCoverageBuckets, discoverCoverageJobs, reconcileCoverageJobTick } from "./coverage/runtime.js";
+import { drainCoverageOutbox, MAX_COVERAGE_OUTBOX_BATCH } from "./coverage/incremental.js";
 import { syncNoveltyFacts } from "./entities/novelty.js";
 import { drainCanonicalOutbox, MAX_CANONICAL_ENQUEUE_IDS } from "./projection/incremental-canonical.js";
 import { drainRawOutbox, MAX_RAW_ENQUEUE_IDS } from "./projection/incremental-raw.js";
@@ -40,6 +41,7 @@ async function measurementLoop(): Promise<void> {
     try {
       const drainedCanonical = await drainCanonicalOutbox(Math.min(measurementConfig.discoveryBatch, MAX_CANONICAL_ENQUEUE_IDS));
       const drainedRaw = await drainRawOutbox(Math.min(measurementConfig.discoveryBatch, MAX_RAW_ENQUEUE_IDS));
+      const drainedCoverage = await drainCoverageOutbox(Math.min(measurementConfig.discoveryBatch, MAX_COVERAGE_OUTBOX_BATCH));
       const discoveredCoverageJobs = await telemetry.measure("discoverCoverageJobs", () => discoverCoverageJobs(measurementConfig.discoveryBatch));
       const discoveredProjectionJobs = await telemetry.measure("discoverProjectionJobs", () => discoverProjectionJobs(measurementConfig.discoveryBatch));
       const discoveredCoverageBuckets = await telemetry.measure("discoverCoverageBuckets", () => discoverCoverageBuckets(new Date(), measurementConfig.discoveryBatch));
@@ -49,7 +51,7 @@ async function measurementLoop(): Promise<void> {
       const routing = await telemetry.measure("routing", () => drainTicks(measurementConfig.aggregationBatch, () => routingMeasurementTick()));
       const coverageBuckets = await telemetry.measure("coverageAggregation", () => drainTicks(measurementConfig.coverageBatch, () => coverageAggregationTick(config.instanceId)));
       const aggregates = await telemetry.measure("aggregation", () => drainTicks(measurementConfig.aggregationBatch, () => aggregationTick(config.instanceId)));
-      const didWork = drainedCanonical + drainedRaw + discoveredCoverageJobs + discoveredProjectionJobs + discoveredCoverageBuckets
+      const didWork = drainedCanonical + drainedRaw + drainedCoverage + discoveredCoverageJobs + discoveredProjectionJobs + discoveredCoverageBuckets
         + reconciledRuns + projected + novelty + routing + coverageBuckets + aggregates;
       if (didWork === 0) await sleep(measurementConfig.tickMs);
     } catch (error) {
