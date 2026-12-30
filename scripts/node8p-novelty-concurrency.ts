@@ -196,7 +196,9 @@ async function runPair(times: Date[], probe: boolean, workers = 2, batch = 1, co
     await guard.query("SET LOCAL statement_timeout='30s'");
     await guard.query("SELECT entity_history_revision_id FROM entity_novelty_outbox WHERE processed_at IS NULL FOR UPDATE");
     const ids = await seedPair(a, times);
-    if (probe) { assert.ok(b); await probeLock(guard, a, b); const id=ids[0]; assert.ok(id); await probeHistoryWriter(guard,a,b,id); }
+    if (probe) { assert.ok(b); await probeLock(guard, a, b); const first=await a.query<{entity_history_revision_id:string}>(
+      "SELECT entity_history_revision_id FROM entity_novelty_outbox WHERE entity_history_revision_id=ANY($1::uuid[]) ORDER BY created_at,entity_history_revision_id LIMIT 1",[ids]);
+      const id=first.rows[0]?.entity_history_revision_id; assert.ok(id); await probeHistoryWriter(guard,a,b,id); }
     if (coalesce) {
       await beginWorker(a);
       assert.equal(await drainNoveltyOutboxTransaction(a,batch,true),batch);
