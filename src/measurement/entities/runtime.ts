@@ -51,6 +51,13 @@ async function recomputeEntityHistory(input: {
     [`${input.entityType}:${input.entityKey}`],
   );
 
+  // Serialize retractions with novelty consumers before touching fact heads.
+  await input.client.query(
+    `SELECT current_revision_id FROM entity_history_heads
+     WHERE entity_type=$1 AND entity_key=$2 FOR UPDATE`,
+    [input.entityType, input.entityKey],
+  );
+
   const observations = await input.client.query<{
     observation_key: string;
     current_revision_id: string;
