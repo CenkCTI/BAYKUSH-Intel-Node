@@ -14,6 +14,7 @@ function booleanEnv(name: string, fallback: boolean): boolean {
 }
 export const measurementConfig = Object.freeze({
   enabled: booleanEnv("MEASUREMENT_ENABLED", true),
+  incrementalNoveltyEnabled: booleanEnv("NODE8P_NOVELTY_INCREMENTAL_ENABLED", false),
   tickMs: integerEnv("MEASUREMENT_TICK_MS", 1_000, 100, 60_000),
   discoveryBatch: integerEnv("MEASUREMENT_DISCOVERY_BATCH", 500, 1, 5_000),
   projectionBatch: integerEnv("MEASUREMENT_PROJECTION_BATCH", 250, 1, 1_000),
