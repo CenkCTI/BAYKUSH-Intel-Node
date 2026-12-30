@@ -117,6 +117,10 @@ jobs:
         run: npm run node3:final-audit
       - name: NODE-3 measurement security audit
         run: npm run node3:security-audit
+      - name: NODE-8P committed backlog worker parity (disposable CI clones)
+        env:
+          NODE8P_BACKLOG_E2E_CONFIRMED: "true"
+        run: npx tsx scripts/test-node8p-backlog-e2e.ts
       - name: NODE-6.2 semantic unit acceptance
         run: npm run test:node6-2
       - name: NODE-6.2 PostgreSQL recovery acceptance
