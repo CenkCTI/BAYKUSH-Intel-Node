@@ -196,6 +196,41 @@ async function run(): Promise<void> {
     await assert.rejects(drainNoveltyOutboxTransaction(client, 101), /Invalid novelty/);
     checks.push({check:"novelty-batch-boundaries",accepted:true});
 
+    await client.query("SAVEPOINT node8p_novelty_fact");
+    const noveltySource = await client.query<{id:string}>("SELECT id FROM source_definitions WHERE source_key='THREATFOX'");
+    const ns = noveltySource.rows[0]?.id;
+    assert.ok(ns, "ThreatFox fixture source required");
+    const calc = await client.query<{active_calculation_id:string}>("SELECT active_calculation_id FROM measurement_definition_heads WHERE measurement_key='ioc.threatfox.first_seen_indicators'");
+    const nc = calc.rows[0]?.active_calculation_id;
+    assert.ok(nc, "ThreatFox novelty calculation required");
+    const revision = await client.query<{id:string}>(`
+      INSERT INTO entity_history_revisions(entity_key,entity_type,revision_number,first_seen_time,last_seen_time,
+        first_source_definition_id,last_source_definition_id,observation_count,source_count,revision_acquisition_basis,input_fingerprint)
+      VALUES ('node8p-novelty-atomicity.invalid','DOMAIN',1,now(),now(),$1,$1,1,1,'LIVE_INCREMENTAL',repeat('d',64)) RETURNING id`,[ns]);
+    const nid = revision.rows[0]?.id;
+    assert.ok(nid);
+    await client.query(`INSERT INTO entity_history_heads(entity_key,entity_type,current_revision_id,first_seen_time,first_seen_date,last_seen_time,last_seen_date,first_source_definition_id,last_source_definition_id,observation_count,source_count,revision_acquisition_basis)
+      SELECT entity_key,entity_type,id,first_seen_time,first_seen_date,last_seen_time,last_seen_date,first_source_definition_id,last_source_definition_id,observation_count,source_count,revision_acquisition_basis FROM entity_history_revisions WHERE id=$1`,[nid]);
+    await client.query("UPDATE entity_novelty_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE processed_at IS NULL");
+    await client.query("INSERT INTO entity_novelty_outbox(entity_history_revision_id) VALUES ($1)",[nid]);
+    await client.query("SAVEPOINT node8p_novelty_fact_drain");
+    assert.equal(await drainNoveltyOutboxTransaction(client,1),1);
+    const receiptCount = () => client.query("SELECT 1 FROM entity_history_measurement_receipts WHERE entity_history_revision_id=$1 AND measurement_calculation_id=$2",[nid,nc]);
+    const inputCount = () => client.query("SELECT 1 FROM measurement_fact_inputs WHERE entity_history_revision_id=$1",[nid]);
+    assert.equal((await receiptCount()).rowCount,1);
+    assert.equal((await inputCount()).rowCount,1);
+    await assert.rejects(client.query("SELECT 1/0"));
+    await client.query("ROLLBACK TO SAVEPOINT node8p_novelty_fact_drain");
+    assert.equal((await receiptCount()).rowCount,0);
+    assert.equal((await inputCount()).rowCount,0);
+    assert.equal((await client.query("SELECT 1 FROM entity_novelty_outbox WHERE entity_history_revision_id=$1 AND processed_at IS NULL",[nid])).rowCount,1);
+    assert.equal(await drainNoveltyOutboxTransaction(client,1),1);
+    assert.equal(await drainNoveltyOutboxTransaction(client,1),0);
+    assert.equal((await receiptCount()).rowCount,1);
+    await client.query("ROLLBACK TO SAVEPOINT node8p_novelty_fact");
+    await client.query("RELEASE SAVEPOINT node8p_novelty_fact");
+    checks.push({check:"novelty-fact-input-receipt-ack-rollback",accepted:true});
+
     const first = makeCandidate({
       measurementKey: "internal.synthetic.events",
       identity: { acceptanceIdentity: "NODE3-REVISION-TEST" },
