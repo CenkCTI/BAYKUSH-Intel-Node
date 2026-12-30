@@ -288,6 +288,25 @@ async function run(): Promise<void> {
       SELECT entity_key,entity_type,id,first_seen_time,first_seen_date,last_seen_time,last_seen_date,first_source_definition_id,last_source_definition_id,observation_count,source_count,revision_acquisition_basis FROM entity_history_revisions WHERE id=$1`,[nid]);
     await client.query("UPDATE entity_novelty_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE processed_at IS NULL");
     await client.query("INSERT INTO entity_novelty_outbox(entity_history_revision_id) VALUES ($1)",[nid]);
+    // A missing active calculation must not starve later claimable events.
+    await client.query("SAVEPOINT node8p_novelty_missing_calculation");
+    const unavailable=await client.query("DELETE FROM measurement_definition_heads WHERE measurement_key='ioc.threatfox.first_seen_indicators'");
+    assert.equal(unavailable.rowCount,1);
+    const fairnessObsolete=await client.query<{id:string}>(`
+      INSERT INTO entity_history_revisions(entity_key,entity_type,revision_number,first_seen_time,last_seen_time,
+        first_source_definition_id,last_source_definition_id,observation_count,source_count,revision_acquisition_basis,input_fingerprint)
+      VALUES ('node8p-fairness-obsolete.invalid','DOMAIN',1,now(),now(),$1,$1,1,1,'LIVE_INCREMENTAL',repeat('c',64)) RETURNING id`,[ns]);
+    const fairnessObsoleteId=fairnessObsolete.rows[0]?.id;
+    assert.ok(fairnessObsoleteId);
+    await client.query("INSERT INTO entity_novelty_outbox(entity_history_revision_id,created_at) VALUES ($1,now()+interval '1 second')",[fairnessObsoleteId]);
+    assert.equal(await drainNoveltyOutboxTransaction(client,1),1);
+    assert.equal((await client.query("SELECT 1 FROM entity_novelty_outbox WHERE entity_history_revision_id=$1 AND processed_at IS NOT NULL",[fairnessObsoleteId])).rowCount,1);
+    assert.equal((await client.query("SELECT 1 FROM entity_novelty_outbox WHERE entity_history_revision_id=$1 AND processed_at IS NULL",[nid])).rowCount,1);
+    assert.equal((await client.query("SELECT 1 FROM entity_history_measurement_receipts WHERE entity_history_revision_id=$1",[nid])).rowCount,0);
+    assert.equal(await drainNoveltyOutboxTransaction(client,1),0);
+    await client.query("ROLLBACK TO SAVEPOINT node8p_novelty_missing_calculation");
+    await client.query("RELEASE SAVEPOINT node8p_novelty_missing_calculation");
+    checks.push({check:"novelty-missing-calculation-no-starvation",accepted:true});
     await client.query("SAVEPOINT node8p_novelty_fact_drain");
     assert.equal(await drainNoveltyOutboxTransaction(client,1),1);
     const receiptCount = () => client.query("SELECT 1 FROM entity_history_measurement_receipts WHERE entity_history_revision_id=$1 AND measurement_calculation_id=$2",[nid,nc]);

@@ -7,7 +7,7 @@ import { pool } from "../src/db/pool.js";
 import { aggregationQueueDepth, aggregationTick } from "../src/measurement/aggregation/engine.js";
 import { applyMeasurementFactCandidate, DirtyBucketAccumulator } from "../src/measurement/projection/runtime.js";
 import { makeCandidate } from "../src/measurement/projection/utils.js";
-import { drainNoveltyOutboxTransaction } from "../src/measurement/entities/novelty.js";
+import { drainNoveltyOutboxTransaction, reconcileNoveltyCalculationTransaction } from "../src/measurement/entities/novelty.js";
 
 const measurement = "ioc.threatfox.first_seen_indicators";
 const granularities = ["FIVE_MINUTES", "HOUR", "DAY"];
@@ -116,7 +116,7 @@ async function probeHistoryWriter(observer: PoolClient, writer: PoolClient, cons
 }
 
 // A committed head replacement must make the old outbox event obsolete.
-async function testCommittedHistoryReplacement(calculation: string, day: Date) {
+async function testCommittedHistoryReplacement(calculation: string, day: Date, reconciliation = false) {
   const guard=await pool.connect();
   const writer=await pool.connect();
   const consumer=await pool.connect();
@@ -127,6 +127,15 @@ async function testCommittedHistoryReplacement(calculation: string, day: Date) {
     assert.ok(old);
     await beginWorker(writer);
     await beginWorker(consumer);
+    if (reconciliation) {
+      // Restrict the isolated reconciliation cursor to the newly seeded key.
+      // All cursor changes and its fact projection roll back after the probe.
+      const current=await consumer.query<{entity_key:string}>("SELECT entity_key FROM entity_history_revisions WHERE id=$1",[old]);
+      const key=current.rows[0]?.entity_key;
+      assert.ok(key);
+      await consumer.query("UPDATE novelty_calculation_reconciliation SET state='COMPLETE',completed_at=now()");
+      await consumer.query("UPDATE novelty_calculation_reconciliation SET state='PENDING',completed_at=NULL,cursor_entity_type='DOMAIN',cursor_entity_key=$2 WHERE measurement_calculation_id=$1",[calculation,key.slice(0,-1)]);
+    }
     assert.equal((await writer.query("SELECT 1 FROM entity_history_heads WHERE current_revision_id=$1 FOR UPDATE",[old])).rowCount,1);
     const replacement=await writer.query<{id:string}>(`
       INSERT INTO entity_history_revisions(entity_key,entity_type,revision_number,first_seen_time,last_seen_time,
@@ -139,7 +148,7 @@ async function testCommittedHistoryReplacement(calculation: string, day: Date) {
     await writer.query("UPDATE entity_history_heads SET current_revision_id=$2 WHERE current_revision_id=$1",[old,next]);
     await writer.query("INSERT INTO entity_novelty_outbox(entity_history_revision_id) VALUES ($1)",[next]);
     const pids=await Promise.all([writer,consumer].map(async c=>(await c.query("SELECT pg_backend_pid() AS pid")).rows[0].pid));
-    const pending=Promise.allSettled([drainNoveltyOutboxTransaction(consumer,1,true)]);
+    const pending=Promise.allSettled([reconciliation ? reconcileNoveltyCalculationTransaction(consumer,1) : drainNoveltyOutboxTransaction(consumer,1,true)]);
     let blocked=false;
     try {
       const deadline=performance.now()+1500;
@@ -147,7 +156,7 @@ async function testCommittedHistoryReplacement(calculation: string, day: Date) {
         await guard.query("SELECT pg_stat_clear_snapshot()");
         const result=await guard.query(`SELECT 1 FROM pg_stat_activity WHERE pid=$2::int
           AND $1::int=ANY(pg_blocking_pids($2::int))
-          AND query ILIKE '%SELECT current_revision_id FROM entity_history_heads%'`,pids);
+          AND query ILIKE $3`,[...pids,reconciliation ? '%SELECT h.entity_type,h.entity_key%' : '%SELECT current_revision_id FROM entity_history_heads%']);
         if(result.rowCount){blocked=true;break;}
         await delay(2);
       } while(performance.now()<deadline);
@@ -159,7 +168,16 @@ async function testCommittedHistoryReplacement(calculation: string, day: Date) {
       if(result.status==="rejected") throw result.reason;
       assert.equal(result.value,1);
     }
-    await consumer.query("COMMIT");
+
+    if (reconciliation) {
+      assert.equal((await consumer.query("SELECT 1 FROM entity_history_measurement_receipts WHERE entity_history_revision_id=$1",[old])).rowCount,0);
+      assert.equal((await consumer.query("SELECT 1 FROM entity_history_measurement_receipts WHERE entity_history_revision_id=$1 AND measurement_calculation_id=$2",[next,calculation])).rowCount,1);
+      assert.equal((await consumer.query("SELECT 1 FROM measurement_fact_inputs WHERE entity_history_revision_id=$1",[next])).rowCount,1);
+      await consumer.query("ROLLBACK");
+      console.log("NODE8P_NOVELTY_RECONCILIATION_STALE "+JSON.stringify({blocked,oldReceipt:0,newReceipt:1,rolledBack:true}));
+      await beginWorker(consumer);
+      await commitOne(consumer,1,true);
+    } else await consumer.query("COMMIT");
     assert.equal((await guard.query("SELECT 1 FROM entity_history_measurement_receipts WHERE entity_history_revision_id=$1",[old])).rowCount,0);
     assert.equal((await guard.query("SELECT 1 FROM measurement_fact_inputs WHERE entity_history_revision_id=$1",[old])).rowCount,0);
     assert.equal((await guard.query("SELECT 1 FROM entity_novelty_outbox WHERE entity_history_revision_id=$1 AND processed_at IS NOT NULL",[old])).rowCount,1);
@@ -357,6 +375,7 @@ export async function testConcurrentNoveltyFacts() {
   let day = 1;
   const nextDay = () => new Date(Date.UTC(2025, 0, day++));
   await testCommittedHistoryReplacement(calculation,nextDay());
+  await testCommittedHistoryReplacement(calculation,nextDay(),true);
   const rounds = 6;
   for (let round = 0; round <= rounds; round++) {
     for (const shared of round % 2 === 0 ? [true, false] : [false, true]) {

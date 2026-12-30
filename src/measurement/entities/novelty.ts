@@ -169,15 +169,29 @@ export async function drainNoveltyOutboxTransaction(client: PoolClient, limit: n
     throw new Error("Invalid novelty outbox batch limit");
   }
   // Acquire calculation locks before event and history locks.
-  await client.query(`
+  const definitionLocks = await client.query<{measurement_key:string}>(`
     SELECT measurement_key FROM measurement_definition_heads
     WHERE measurement_key IN ('ioc.threatfox.first_seen_indicators','malware.malwarebazaar.first_seen_hashes')
     ORDER BY measurement_key FOR SHARE`);
+  const activeKeys = new Set(definitionLocks.rows.map(row => row.measurement_key));
   const claimed = await client.query<{entity_history_revision_id: string}>(`
-    SELECT entity_history_revision_id FROM entity_novelty_outbox
-    WHERE processed_at IS NULL
-    ORDER BY created_at, entity_history_revision_id
-    LIMIT $1 FOR UPDATE SKIP LOCKED`, [limit]);
+    SELECT event.entity_history_revision_id FROM entity_novelty_outbox event
+    WHERE event.processed_at IS NULL
+      -- A missing calculation must not occupy every bounded claim indefinitely.
+      -- Obsolete and ineligible events are still claimable for acknowledgement.
+      AND (($2::boolean AND $3::boolean) OR NOT EXISTS (
+        SELECT 1 FROM entity_history_heads h
+        JOIN source_definitions s ON s.id=h.first_source_definition_id
+        WHERE h.current_revision_id=event.entity_history_revision_id
+          AND (
+            (s.source_key='THREATFOX' AND h.entity_type IN ('IP','DOMAIN','URL','HASH')
+              AND NOT $2::boolean)
+            OR (s.source_key='MALWAREBAZAAR' AND h.entity_type='HASH' AND h.entity_key LIKE 'sha256:%'
+              AND NOT $3::boolean)
+          )
+      ))
+    ORDER BY event.created_at, event.entity_history_revision_id
+    LIMIT $1 FOR UPDATE OF event SKIP LOCKED`, [limit,activeKeys.has('ioc.threatfox.first_seen_indicators'),activeKeys.has('malware.malwarebazaar.first_seen_hashes')]);
   const dirtyBuckets = coalesce ? new DirtyBucketAccumulator() : undefined;
   let processed = 0;
   for (const event of claimed.rows) {
@@ -269,28 +283,40 @@ export async function reconcileNoveltyCalculationTransaction(client: PoolClient,
     FOR UPDATE SKIP LOCKED`,[selection.measurement_calculation_id]);
   if (!claimed.rows[0]) return 0;
   const job={...selection,...claimed.rows[0]};
-  const rows=await client.query<NoveltyRow>(`
-    SELECT h.current_revision_id AS history_revision_id,h.entity_key,h.entity_type,
-      h.first_seen_time,h.first_seen_date::text,h.first_source_definition_id,
-      s.source_key AS first_source_key,h.revision_acquisition_basis,r.input_fingerprint,
-      $4::text AS measurement_key,$5::uuid AS calculation_id
-    FROM entity_history_heads h JOIN entity_history_revisions r ON r.id=h.current_revision_id
-    JOIN source_definitions s ON s.id=h.first_source_definition_id
-    WHERE ($1::text IS NULL OR (h.entity_type::text,h.entity_key)>($1::text,$2::text))
+  // Lock only the current head identities first. Joining immutable revisions
+  // before waiting for a head lock can retain an obsolete join snapshot.
+  const selectedHeads=await client.query<{entity_type:string;entity_key:string}>(`
+    SELECT h.entity_type,h.entity_key
+    FROM entity_history_heads h JOIN source_definitions s ON s.id=h.first_source_definition_id
+    WHERE ($1::text IS NULL OR (h.entity_type,h.entity_key)>($1::text,$2::text))
       AND (($4='ioc.threatfox.first_seen_indicators' AND s.source_key='THREATFOX' AND h.entity_type IN ('IP','DOMAIN','URL','HASH'))
       OR ($4='malware.malwarebazaar.first_seen_hashes' AND s.source_key='MALWAREBAZAAR' AND h.entity_type='HASH' AND h.entity_key LIKE 'sha256:%'))
-    ORDER BY h.entity_type::text,h.entity_key LIMIT $3 FOR UPDATE OF h`,
-    [job.cursor_entity_type,job.cursor_entity_key,limit,job.measurement_key,job.measurement_calculation_id]);
-  for (const row of rows.rows) {
+    ORDER BY h.entity_type,h.entity_key LIMIT $3 FOR UPDATE OF h`,
+    [job.cursor_entity_type,job.cursor_entity_key,limit,job.measurement_key]);
+  for (const entity of selectedHeads.rows) {
+    // Read under the acquired lock using a fresh READ COMMITTED statement.
+    const rows=await client.query<NoveltyRow>(`
+      SELECT h.current_revision_id AS history_revision_id,h.entity_key,h.entity_type,
+        h.first_seen_time,h.first_seen_date::text,h.first_source_definition_id,
+        s.source_key AS first_source_key,h.revision_acquisition_basis,r.input_fingerprint,
+        $3::text AS measurement_key,$4::uuid AS calculation_id
+      FROM entity_history_heads h JOIN entity_history_revisions r ON r.id=h.current_revision_id
+      JOIN source_definitions s ON s.id=h.first_source_definition_id
+      WHERE h.entity_type=$1 AND h.entity_key=$2
+        AND (($3='ioc.threatfox.first_seen_indicators' AND s.source_key='THREATFOX' AND h.entity_type IN ('IP','DOMAIN','URL','HASH'))
+        OR ($3='malware.malwarebazaar.first_seen_hashes' AND s.source_key='MALWAREBAZAAR' AND h.entity_type='HASH' AND h.entity_key LIKE 'sha256:%'))`,
+      [entity.entity_type,entity.entity_key,job.measurement_key,job.measurement_calculation_id]);
+    const row=rows.rows[0];
+    if (!row) continue;
     const receipt=await client.query(`SELECT 1 FROM entity_history_measurement_receipts WHERE entity_history_revision_id=$1 AND measurement_calculation_id=$2`,[row.history_revision_id,row.calculation_id]);
     if (!receipt.rowCount) await applyNoveltyRow(client,row);
   }
-  const last=rows.rows[rows.rows.length-1];
+  const last=selectedHeads.rows[selectedHeads.rows.length-1];
   await client.query(`UPDATE novelty_calculation_reconciliation SET
     state=CASE WHEN $4 THEN 'COMPLETE' ELSE 'RUNNING' END,
     cursor_entity_type=$2,cursor_entity_key=$3,updated_at=now(),
     completed_at=CASE WHEN $4 THEN now() ELSE NULL END
     WHERE measurement_calculation_id=$1`,
-    [job.measurement_calculation_id,last?.entity_type??job.cursor_entity_type,last?.entity_key??job.cursor_entity_key,rows.rows.length<limit]);
-  return rows.rows.length;
+    [job.measurement_calculation_id,last?.entity_type??job.cursor_entity_type,last?.entity_key??job.cursor_entity_key,selectedHeads.rows.length<limit]);
+  return selectedHeads.rows.length;
 }
