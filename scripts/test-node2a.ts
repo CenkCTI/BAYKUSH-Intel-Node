@@ -216,6 +216,25 @@ async function main(): Promise<void> {
   assert.equal(liveRun.trigger, "SCHEDULED");
   assert.equal(liveRun.purpose, "LIVE_INCREMENTAL");
 
+  // A locked pending event must be skipped by a second consumer.
+  const lockOwner = await pool.connect();
+  const contender = await pool.connect();
+  try {
+    await lockOwner.query("BEGIN");
+    await contender.query("BEGIN");
+    const lock = await lockOwner.query("SELECT collection_run_id FROM coverage_run_outbox WHERE collection_run_id=$1 AND processed_at IS NULL FOR UPDATE",[completedBootstrap.id]);
+    assert.equal(lock.rowCount,1);
+    const skipped = await contender.query("SELECT collection_run_id FROM coverage_run_outbox WHERE collection_run_id=$1 AND processed_at IS NULL FOR UPDATE SKIP LOCKED",[completedBootstrap.id]);
+    assert.equal(skipped.rowCount,0);
+    await lockOwner.query("ROLLBACK");
+    const available = await contender.query("SELECT collection_run_id FROM coverage_run_outbox WHERE collection_run_id=$1 AND processed_at IS NULL FOR UPDATE SKIP LOCKED",[completedBootstrap.id]);
+    assert.equal(available.rowCount,1);
+  } finally {
+    await lockOwner.query("ROLLBACK").catch(()=>undefined);
+    await contender.query("ROLLBACK").catch(()=>undefined);
+    lockOwner.release();
+    contender.release();
+  }
   const coverage = await pool.connect();
   try {
     await coverage.query("BEGIN");
