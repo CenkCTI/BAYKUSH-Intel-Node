@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { drainCoverageOutboxTransaction } from "../src/measurement/coverage/incremental.js";
 import { pool } from "../src/db/pool.js";
 import { normalizerTick } from "../src/runtime/normalization.js";
 import { claimNextRun, claimNextWorkUnit, ensureWorkUnit, persistWorkSuccess, enqueueDueRuns, setSourceEnabled } from "../src/runtime/repository.js";
@@ -218,14 +219,28 @@ async function main(): Promise<void> {
   const coverage = await pool.connect();
   try {
     await coverage.query("BEGIN");
+    // Isolate the consumer to this fixture; all changes are rolled back.
+    await coverage.query("UPDATE coverage_run_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE processed_at IS NULL AND collection_run_id<>$1",[liveRun.id]);
     for (const state of ["SUCCEEDED","FAILED","PARTIAL","CANCELLED"]) {
       await coverage.query("SAVEPOINT coverage_state");
       await coverage.query("UPDATE collection_runs SET state=$2,finished_at=now() WHERE id=$1",[liveRun.id,state]);
       assert.equal((await coverage.query("SELECT collection_run_id FROM coverage_run_outbox WHERE collection_run_id=$1",[liveRun.id])).rowCount,1);
       await coverage.query("UPDATE collection_runs SET state=state WHERE id=$1",[liveRun.id]);
       assert.equal((await coverage.query("SELECT collection_run_id FROM coverage_run_outbox WHERE collection_run_id=$1",[liveRun.id])).rowCount,1);
+      const expected = await coverage.query<{collection_run_id:string;source_definition_id:string}>(
+        `SELECT run.id AS collection_run_id,run.source_definition_id FROM collection_runs run
+         WHERE run.id=$1 AND run.state IN ('SUCCEEDED','FAILED','PARTIAL','CANCELLED')
+         AND NOT EXISTS (SELECT 1 FROM coverage_reconciliation_jobs job WHERE job.collection_run_id=run.id)`,[liveRun.id]);
+      assert.equal(expected.rowCount,1);
+      const drained = await drainCoverageOutboxTransaction(coverage,250);
+      assert.deepEqual(drained,{processed:1,enqueued:1});
+      const actual = await coverage.query("SELECT collection_run_id,source_definition_id FROM coverage_reconciliation_jobs WHERE collection_run_id=$1",[liveRun.id]);
+      assert.deepEqual(actual.rows,expected.rows);
+      assert.deepEqual(await drainCoverageOutboxTransaction(coverage,250),{processed:0,enqueued:0});
+      await assert.rejects(coverage.query("SELECT 1/0"));
       await coverage.query("ROLLBACK TO SAVEPOINT coverage_state");
       await coverage.query("RELEASE SAVEPOINT coverage_state");
+      assert.equal((await coverage.query("SELECT collection_run_id FROM coverage_reconciliation_jobs WHERE collection_run_id=$1",[liveRun.id])).rowCount,0);
       assert.equal((await coverage.query("SELECT collection_run_id FROM coverage_run_outbox WHERE collection_run_id=$1",[liveRun.id])).rowCount,0);
     }
     await coverage.query("ROLLBACK");
