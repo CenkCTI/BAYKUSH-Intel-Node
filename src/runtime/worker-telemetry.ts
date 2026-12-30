@@ -5,6 +5,7 @@ import { LatencyHistogram } from "./performance-metrics.js";
 
 export const WORKER_STAGES = {
   MEASUREMENT: [
+    "canonicalOutbox", "rawOutbox", "coverageOutbox", "noveltyOutbox", "noveltyReconciliation",
     "discoverCoverageJobs", "discoverProjectionJobs", "discoverCoverageBuckets",
     "reconcileCoverage", "projection", "novelty", "routing",
     "coverageAggregation", "aggregation",
