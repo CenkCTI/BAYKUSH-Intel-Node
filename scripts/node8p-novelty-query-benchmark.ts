@@ -35,7 +35,9 @@ try {
        const result=await db.query("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON, TIMING OFF) "+(variant==="legacy"?legacy:incremental));
        const plan=result.rows[0]["QUERY PLAN"][0];
        assert.equal(plan.Plan["Actual Rows"],Math.min(pending,100));
-       samples[variant].push({executionMs:plan["Execution Time"],localHit:plan.Plan["Local Hit Blocks"],localRead:plan.Plan["Local Read Blocks"],tempWritten:plan.Plan["Temp Written Blocks"]});
+       const variantSamples = samples[variant];
+       assert.ok(variantSamples, "Unknown benchmark variant");
+       variantSamples.push({executionMs:plan["Execution Time"],localHit:plan.Plan["Local Hit Blocks"],localRead:plan.Plan["Local Read Blocks"],tempWritten:plan.Plan["Temp Written Blocks"]});
      }
    }
    console.log("NODE8P_NOVELTY_SELECTION "+JSON.stringify({history:100000,pending,samples}));
