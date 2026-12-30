@@ -156,13 +156,12 @@ export async function drainNoveltyOutboxTransaction(client: PoolClient, limit: n
     LIMIT $1 FOR UPDATE SKIP LOCKED`, [limit]);
   let processed = 0;
   for (const event of claimed.rows) {
-    // Lock current history before reading candidate. Missing or ineligible heads
-    // remain pending until lifecycle/activation reconciliation is implemented.
     const head = await client.query(`
       SELECT current_revision_id FROM entity_history_heads
       WHERE current_revision_id=$1 FOR UPDATE`, [event.entity_history_revision_id]);
-    if (!head.rowCount) continue;
-    const rows = await client.query<NoveltyRow>(`SELECT h.current_revision_id AS history_revision_id,
+    // Missing current revision is obsolete; history revisions are immutable.
+    if (head.rowCount) {
+      const rows = await client.query<NoveltyRow>(`SELECT h.current_revision_id AS history_revision_id,
             h.entity_key,h.entity_type,h.first_seen_time,h.first_seen_date::text,
             h.first_source_definition_id,source.source_key AS first_source_key,
             h.revision_acquisition_basis,history.input_fingerprint,
@@ -197,24 +196,24 @@ export async function drainNoveltyOutboxTransaction(client: PoolClient, limit: n
        )
      )
        AND h.current_revision_id=$1
-       AND NOT EXISTS (
-         SELECT 1
-         FROM entity_history_measurement_receipts receipt
-         WHERE receipt.entity_history_revision_id=h.current_revision_id
-           AND receipt.measurement_calculation_id=CASE
-             WHEN source.source_key='THREATFOX' THEN tf_head.active_calculation_id
-             ELSE mb_head.active_calculation_id
-           END
-       )
-     `, [event.entity_history_revision_id]);
-    const row = rows.rows[0];
-    if (!row?.measurement_key || !row.calculation_id) continue;
-    const active = await client.query(`
-      SELECT active_calculation_id FROM measurement_definition_heads
-      WHERE measurement_key=$1 AND active_calculation_id=$2 FOR SHARE`,
-      [row.measurement_key, row.calculation_id]);
-    if (!active.rowCount) continue;
-    await applyNoveltyRow(client, row);
+`, [event.entity_history_revision_id]);
+
+      const row = rows.rows[0];
+      // No eligible source/type: acknowledge. Eligible but no calculation: defer.
+      if (row?.measurement_key) {
+        if (!row.calculation_id) continue;
+        const active = await client.query(`
+          SELECT active_calculation_id FROM measurement_definition_heads
+          WHERE measurement_key=$1 AND active_calculation_id=$2 FOR SHARE`,
+          [row.measurement_key, row.calculation_id]);
+        if (!active.rowCount) continue;
+        const receipt = await client.query(`
+          SELECT 1 FROM entity_history_measurement_receipts
+          WHERE entity_history_revision_id=$1 AND measurement_calculation_id=$2`,
+          [row.history_revision_id, row.calculation_id]);
+        if (!receipt.rowCount) await applyNoveltyRow(client, row);
+      }
+    }
     const ack = await client.query(`
       UPDATE entity_novelty_outbox SET processed_at=GREATEST(clock_timestamp(),created_at)
       WHERE entity_history_revision_id=$1 AND processed_at IS NULL`,
