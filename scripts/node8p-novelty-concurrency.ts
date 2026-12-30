@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import type { PoolClient } from "pg";
+import { config } from "../src/config.js";
 import { pool } from "../src/db/pool.js";
 import { aggregationQueueDepth, aggregationTick } from "../src/measurement/aggregation/engine.js";
 import { drainNoveltyOutboxTransaction } from "../src/measurement/entities/novelty.js";
@@ -18,7 +19,7 @@ async function seedPair(client: PoolClient, times: Date[]) {
     FROM source_definitions s CROSS JOIN unnest($1::timestamptz[]) AS t(instant)
     WHERE s.source_key='THREATFOX' RETURNING id`, [times]);
   const ids = fixtures.rows.map(row => row.id);
-  assert.equal(ids.length, 2);
+  assert.equal(ids.length, times.length);
   await client.query(`
     INSERT INTO entity_history_heads(entity_key,entity_type,current_revision_id,first_seen_time,first_seen_date,
       last_seen_time,last_seen_date,first_source_definition_id,last_source_definition_id,observation_count,
@@ -83,19 +84,28 @@ async function commitOne(client: PoolClient) {
   }
 }
 
-async function runPair(times: Date[], probe: boolean) {
+async function runPair(times: Date[], probe: boolean, workers = 2) {
   const guard = await pool.connect();
-  const a = await pool.connect();
-  const b = await pool.connect();
+  const connections: PoolClient[] = [];
   try {
+    assert.ok(config.databasePoolMax >= workers + 1, "insufficient acceptance pool capacity");
+    for (let i=0; i<workers; i++) connections.push(await pool.connect());
+    const a = connections[0];
+    const b = connections[1];
+    assert.ok(a);
     await guard.query("BEGIN");
     await guard.query("SET LOCAL statement_timeout='30s'");
     await guard.query("SELECT entity_history_revision_id FROM entity_novelty_outbox WHERE processed_at IS NULL FOR UPDATE");
     const ids = await seedPair(a, times);
-    if (probe) await probeLock(guard, a, b);
-    await Promise.all([beginWorker(a), beginWorker(b)]);
+    if (probe) { assert.ok(b); await probeLock(guard, a, b); }
+    assert.equal(times.length % workers, 0);
     const start = performance.now();
-    const results = await Promise.allSettled([commitOne(a), commitOne(b)]);
+    const results = await Promise.allSettled(connections.map(async client => {
+      for (let i=0; i<times.length/workers; i++) {
+        await beginWorker(client);
+        await commitOne(client);
+      }
+    }));
     const elapsedMs = performance.now() - start;
     for (const result of results) if (result.status === "rejected") throw result.reason;
 
@@ -110,14 +120,14 @@ async function runPair(times: Date[], probe: boolean) {
       WHERE d.measurement_key=$1 AND e.id=ANY($2::uuid[]) AND f.entity_key=e.entity_key
         AND f.numeric_value=1 AND f.event_time=e.first_seen_time`, [measurement, ids]);
     assert.deepEqual(facts.rows.map(row => row.id).sort(), [...ids].sort());
-    assert.equal(new Set(facts.rows.map(row => row.fact_id)).size, 2);
-    assert.equal((await a.query("SELECT 1 FROM measurement_fact_inputs WHERE entity_history_revision_id=ANY($1::uuid[])", [ids])).rowCount, 2);
+    assert.equal(new Set(facts.rows.map(row => row.fact_id)).size, times.length);
+    assert.equal((await a.query("SELECT 1 FROM measurement_fact_inputs WHERE entity_history_revision_id=ANY($1::uuid[])", [ids])).rowCount, times.length);
     await a.query("BEGIN");
     assert.equal(await drainNoveltyOutboxTransaction(a, 1), 0);
     await a.query("ROLLBACK");
     return elapsedMs;
   } finally {
-    for (const connection of [a, b, guard]) {
+    for (const connection of [...connections, guard]) {
       await connection.query("ROLLBACK").catch(() => {});
       connection.release();
     }
@@ -126,8 +136,8 @@ async function runPair(times: Date[], probe: boolean) {
 
 // Only run against the disposable acceptance database. The global aggregator
 // must see exactly this pair's keys and revisions before it is allowed to work.
-async function aggregatePair(calculation: string, days: Date[]) {
-  const count = 2 / days.length;
+async function aggregatePair(calculation: string, days: Date[], records = 2) {
+  const count = records / days.length;
   const expected = days.flatMap(day => granularities.map(g => [calculation, g, day.toISOString(), "GLOBAL", count]));
   type Bucket = { calc: string; granularity: string; start: Date; scope: string; n: number };
   const keys = (rows: Bucket[]) => rows.map(row => [row.calc, row.granularity, row.start.toISOString(), row.scope, row.n]);
@@ -173,6 +183,23 @@ export async function testConcurrentNoveltyFacts() {
       console.log("NODE8P_NOVELTY_CONCURRENT_FACT " + JSON.stringify({
         workers: 2, batch: 1, processed: 2, elapsedMs, scope, round, ...lifecycle,
       }));
+    }
+  }
+  // Fixed workload: eight events, one event per committed transaction.
+  // Rotate worker order across rounds; fresh dates prevent cross-case bucket reuse.
+  const workerCounts = [1, 2, 4, 8];
+  for (let round=0; round<=4; round++) {
+    for (const workers of [...workerCounts.slice(round%4), ...workerCounts.slice(0,round%4)]) {
+      for (const shared of round%2===0 ? [true,false] : [false,true]) {
+        const days = Array.from({length:shared?1:8}, nextDay);
+        const times = Array.from({length:8}, (_,i)=>days[shared?0:i]!);
+        const elapsedMs = await runPair(times,false,workers);
+        const lifecycle = await aggregatePair(calculation,days,8);
+        if (round>0) console.log("NODE8P_NOVELTY_WORKER_SCALING "+JSON.stringify({
+          workers, batch:1, processed:8, elapsedMs, round,
+          scope:shared?"shared-bucket-commit":"disjoint-bucket-commit", ...lifecycle,
+        }));
+      }
     }
   }
 }
