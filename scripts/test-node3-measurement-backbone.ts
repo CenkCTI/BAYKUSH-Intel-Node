@@ -1,4 +1,4 @@
-import { drainNoveltyOutboxTransaction } from "../src/measurement/entities/novelty.js";
+import { drainNoveltyOutboxTransaction, reconcileNoveltyCalculationTransaction } from "../src/measurement/entities/novelty.js";
 import assert from "node:assert/strict";
 import { enqueueCanonicalIdentities } from "../src/measurement/projection/incremental-canonical.js";
 import { enqueueRawIdentities, drainRawOutboxTransaction } from "../src/measurement/projection/incremental-raw.js";
@@ -227,6 +227,36 @@ async function run(): Promise<void> {
     assert.equal(await drainNoveltyOutboxTransaction(client,1),1);
     assert.equal(await drainNoveltyOutboxTransaction(client,1),0);
     assert.equal((await receiptCount()).rowCount,1);
+    // Reuse the deterministic history fixture; isolate cursor selection in this rolled-back transaction.
+    await client.query("ROLLBACK TO SAVEPOINT node8p_novelty_fact_drain");
+    await client.query("UPDATE novelty_calculation_reconciliation SET state='COMPLETE',completed_at=now()");
+    await client.query(`UPDATE novelty_calculation_reconciliation SET state='PENDING',completed_at=NULL,
+      cursor_entity_type=NULL,cursor_entity_key=NULL WHERE measurement_calculation_id=$1`,[nc]);
+    const cursor = async () => (await client.query(`SELECT state,cursor_entity_type,cursor_entity_key,activation_generation
+      FROM novelty_calculation_reconciliation WHERE measurement_calculation_id=$1`,[nc])).rows[0];
+    const before = await cursor();
+    assert.equal(before.state,"PENDING");
+    await assert.rejects(reconcileNoveltyCalculationTransaction(client,0),/Invalid novelty/);
+    await assert.rejects(reconcileNoveltyCalculationTransaction(client,101),/Invalid novelty/);
+    await client.query("SAVEPOINT node8p_cursor_batch");
+    assert.equal(await reconcileNoveltyCalculationTransaction(client,1),1);
+    const advanced=await cursor();
+    assert.equal(advanced.state,"RUNNING");
+    assert.ok(advanced.cursor_entity_key);
+    await assert.rejects(client.query("SELECT 1/0"));
+    await client.query("ROLLBACK TO SAVEPOINT node8p_cursor_batch");
+    assert.deepEqual(await cursor(),before);
+    assert.equal(await reconcileNoveltyCalculationTransaction(client,1),1);
+    assert.deepEqual(await cursor(),advanced);
+    // Drain a bounded fixture workload, failing rather than silently skipping acceptance.
+    for(let i=0;i<100 && (await cursor()).state!=="COMPLETE";i++){
+      assert.ok(await reconcileNoveltyCalculationTransaction(client,100)<=100);
+    }
+    assert.equal((await cursor()).state,"COMPLETE");
+    assert.equal((await receiptCount()).rowCount,1);
+    assert.equal((await inputCount()).rowCount,1);
+    assert.equal(await reconcileNoveltyCalculationTransaction(client,100),0);
+    checks.push({check:"novelty-reconciliation-cursor-rollback-replay-completion",accepted:true});
     await client.query("ROLLBACK TO SAVEPOINT node8p_novelty_fact");
     await client.query("RELEASE SAVEPOINT node8p_novelty_fact");
     checks.push({check:"novelty-fact-input-receipt-ack-rollback",accepted:true});
