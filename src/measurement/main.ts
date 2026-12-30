@@ -1,3 +1,4 @@
+import { runIncrementalStage, type IncrementalStage } from "./incremental-stage.js";
 import { config } from "../config.js";
 import { pool, withTransaction } from "../db/pool.js";
 import { startHeartbeatLoop } from "../runtime/heartbeat.js";
@@ -31,15 +32,8 @@ async function drainTicks(limit: number, tick: () => Promise<boolean>): Promise<
   return processed;
 }
 
-async function incrementalStage(stage: "canonicalOutbox" | "rawOutbox" | "coverageOutbox" | "noveltyOutbox" | "noveltyReconciliation", work: () => Promise<number>): Promise<number> {
-  if (stopping) return 0;
-  try {
-    return await telemetry.measure(stage, work);
-  } catch (error) {
-    console.error("incremental measurement stage failed", stage, error);
-    return 0;
-  }
-}
+const incrementalStage = (stage: IncrementalStage, work: () => Promise<number>) =>
+  runIncrementalStage(telemetry, stage, work, stopping, (name,error) => console.error("incremental measurement stage failed",name,error));
 
 async function measurementLoop(): Promise<void> {
   await syncMeasurementRegistry();
