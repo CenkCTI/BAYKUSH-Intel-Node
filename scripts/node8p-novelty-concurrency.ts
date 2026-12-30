@@ -76,6 +76,43 @@ async function probeLock(observer: PoolClient, owner: PoolClient, waiter: PoolCl
   console.log("NODE8P_NOVELTY_LOCK_PROBE " + JSON.stringify({ scope: "forced-shared-bucket-rollback", ...sample }));
 }
 
+// Model the history writer's head lock with an independent SQL session.
+// The actual consumer must recheck the head after the writer commits.
+async function probeHistoryWriter(observer: PoolClient, writer: PoolClient, consumer: PoolClient, id: string) {
+  await beginWorker(writer);
+  await beginWorker(consumer);
+  const locked=await writer.query("SELECT current_revision_id FROM entity_history_heads WHERE current_revision_id=$1 FOR UPDATE",[id]);
+  assert.equal(locked.rowCount,1);
+  // A disappearing head represents a retracted history. Roll back the fixture
+  // after observing the wait, so the ordinary acceptance run can consume it.
+  await writer.query("DELETE FROM entity_history_heads WHERE current_revision_id=$1",[id]);
+  const pids=await Promise.all([writer,consumer].map(async c=>(await c.query("SELECT pg_backend_pid() AS pid")).rows[0].pid));
+  const pending=Promise.allSettled([drainNoveltyOutboxTransaction(consumer,1,true)]);
+  try {
+    let blocked=false;
+    const deadline=performance.now()+1500;
+    do {
+      const result=await observer.query(`SELECT 1 FROM pg_stat_activity WHERE pid=$2::int
+        AND $1::int=ANY(pg_blocking_pids($2::int))
+        AND query ILIKE '%SELECT current_revision_id FROM entity_history_heads%'`,pids);
+      if(result.rowCount){blocked=true;break;}
+      await delay(2);
+    } while(performance.now()<deadline);
+    assert.ok(blocked,"consumer must wait for the history writer head lock");
+  } finally {
+    await writer.query("ROLLBACK");
+    const [result]=await pending;
+    await consumer.query("ROLLBACK");
+    if(result.status==="rejected") throw result.reason;
+    assert.equal(result.value,1);
+  }
+  assert.equal((await observer.query("SELECT 1 FROM entity_history_heads WHERE current_revision_id=$1",[id])).rowCount,1);
+  assert.equal((await observer.query("SELECT 1 FROM entity_novelty_outbox WHERE entity_history_revision_id=$1 AND processed_at IS NULL",[id])).rowCount,1);
+  assert.equal((await observer.query("SELECT 1 FROM entity_history_measurement_receipts WHERE entity_history_revision_id=$1",[id])).rowCount,0);
+  assert.equal((await observer.query("SELECT 1 FROM measurement_fact_inputs WHERE entity_history_revision_id=$1",[id])).rowCount,0);
+  console.log("NODE8P_NOVELTY_HISTORY_LOCK "+JSON.stringify({scope:"synthetic-writer-rollback",blocked:true,consumerRollback:true}));
+}
+
 async function commitOne(client: PoolClient, batch: number, coalesce: boolean) {
   try {
     assert.equal(await drainNoveltyOutboxTransaction(client, batch, coalesce), batch);
@@ -100,7 +137,7 @@ async function runPair(times: Date[], probe: boolean, workers = 2, batch = 1, co
     await guard.query("SET LOCAL statement_timeout='30s'");
     await guard.query("SELECT entity_history_revision_id FROM entity_novelty_outbox WHERE processed_at IS NULL FOR UPDATE");
     const ids = await seedPair(a, times);
-    if (probe) { assert.ok(b); await probeLock(guard, a, b); }
+    if (probe) { assert.ok(b); await probeLock(guard, a, b); const id=ids[0]; assert.ok(id); await probeHistoryWriter(guard,a,b,id); }
     if (coalesce) {
       await beginWorker(a);
       assert.equal(await drainNoveltyOutboxTransaction(a,batch,true),batch);
