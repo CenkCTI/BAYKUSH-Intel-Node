@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { PoolClient } from "pg";
 import { config } from "../src/config.js";
 import { pool } from "../src/db/pool.js";
 import { aggregationQueueDepth, aggregationTick } from "../src/measurement/aggregation/engine.js";
+import { applyMeasurementFactCandidate, DirtyBucketAccumulator } from "../src/measurement/projection/runtime.js";
+import { makeCandidate } from "../src/measurement/projection/utils.js";
 import { drainNoveltyOutboxTransaction } from "../src/measurement/entities/novelty.js";
 
 const measurement = "ioc.threatfox.first_seen_indicators";
@@ -176,6 +179,70 @@ async function aggregatePair(calculation: string, days: Date[], records = 2) {
   return { buckets: settled.rows.length, remaining };
 }
 
+// Compare the actual projection writer on identical inputs under savepoints.
+async function testRevisionCoalescing(calculation: string) {
+  const client=await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const source=await client.query<{id:string}>("SELECT id FROM source_definitions WHERE source_key='THREATFOX'");
+    const sourceDefinitionId=source.rows[0]?.id;
+    assert.ok(sourceDefinitionId);
+    const entityKey="node8p-revision-"+randomUUID()+".invalid";
+    const candidate=(eventTime:string, fingerprintMaterial:string)=>makeCandidate({
+      measurementKey:measurement,identity:{entityType:"DOMAIN",entityKey},factKind:"EVENT",
+      eventTime,eventDate:null,timePrecision:"INSTANT",numericValue:1,entityKey,entityType:"DOMAIN",
+      dimensions:{},acquisitionBasis:"LIVE_INCREMENTAL",sourceModelVersion:null,inputRole:"ENTITY_HISTORY",fingerprintMaterial,
+    });
+    const first=candidate("2040-01-01T00:00:00.000Z","first");
+    const same=candidate("2040-01-01T00:00:00.000Z","revised");
+    const moved=candidate("2040-01-02T00:00:00.000Z","moved");
+    const apply=(c:ReturnType<typeof candidate>,dirtyBuckets?:DirtyBucketAccumulator)=>applyMeasurementFactCandidate({
+      client,calculationId:calculation,sourceDefinitionId,candidate:c,
+      ...(dirtyBuckets?{dirtyBuckets}:{}),
+    });
+    assert.equal(await apply(first),true);
+    await client.query("UPDATE measurement_dirty_buckets SET lease_owner='node8p-revision-test',lease_expires_at=now()+interval '1 minute' WHERE measurement_calculation_id=$1",[calculation]);
+    await client.query("SAVEPOINT revision_baseline");
+    const snapshot=async()=>({
+      buckets:(await client.query(`SELECT granularity,bucket_start,bucket_end,scope_key,dirty_revision,dirty_reasons,lease_owner,lease_expires_at
+        FROM measurement_dirty_buckets WHERE measurement_calculation_id=$1 ORDER BY granularity,bucket_start`,[calculation])).rows,
+      facts:(await client.query(`SELECT revision_number,event_time,input_fingerprint,fact_state FROM measurement_facts
+        WHERE measurement_calculation_id=$1 AND fact_key=$2 ORDER BY revision_number`,[calculation,first.factKey])).rows,
+      head:(await client.query(`SELECT f.revision_number,f.event_time FROM measurement_fact_heads h JOIN measurement_facts f ON f.id=h.current_fact_id
+        WHERE h.measurement_calculation_id=$1 AND h.fact_key=$2`,[calculation,first.factKey])).rows,
+    });
+    const baseline=await snapshot();
+    assert.equal(baseline.buckets.length,3);
+    const run=async(coalesce:boolean)=>{
+      const accumulator=coalesce?new DirtyBucketAccumulator():undefined;
+      assert.equal(await apply(same,accumulator),true);
+      assert.equal(await apply(same,accumulator),false);
+      assert.equal(await apply(moved,accumulator),true);
+      await accumulator?.flush(client);
+      return snapshot();
+    };
+    const legacy=await run(false);
+    assert.equal(legacy.facts.length,3);
+    assert.equal(legacy.buckets.length,6);
+    for(const row of legacy.buckets){
+      const old=new Date(row.bucket_start).getUTCDate()===1;
+      assert.equal(Number(row.dirty_revision),old?4:1);
+      assert.deepEqual(row.dirty_reasons,old?["NEW_FACT","FACT_REVISED","FACT_REVISED","FACT_REVISED"]:["FACT_REVISED"]);
+      assert.equal(row.lease_owner,null);
+      assert.equal(row.lease_expires_at,null);
+    }
+    await client.query("ROLLBACK TO SAVEPOINT revision_baseline");
+    assert.deepEqual(await snapshot(),baseline);
+    assert.deepEqual(await run(true),legacy);
+    await client.query("ROLLBACK TO SAVEPOINT revision_baseline");
+    assert.deepEqual(await snapshot(),baseline);
+    console.log("NODE8P_NOVELTY_REVISION_PARITY "+JSON.stringify({facts:3,buckets:6,rollback:true,leaseInvalidation:true,fingerprintNoop:true}));
+  } finally {
+    await client.query("ROLLBACK").catch(()=>{});
+    client.release();
+  }
+}
+
 export async function testConcurrentNoveltyFacts() {
   assert.equal(process.env.NODE3_ACCEPTANCE_CONFIRMED, "true");
   assert.equal(await aggregationQueueDepth(), 0, "concurrency acceptance requires an empty dirty queue");
@@ -183,6 +250,7 @@ export async function testConcurrentNoveltyFacts() {
     "SELECT active_calculation_id FROM measurement_definition_heads WHERE measurement_key=$1", [measurement]);
   const calculation = definition.rows[0]?.active_calculation_id;
   assert.ok(calculation);
+  await testRevisionCoalescing(calculation);
   // UTC midnight aligns all three granularities. Use fresh dates for every pair.
   let day = 1;
   const nextDay = () => new Date(Date.UTC(2025, 0, day++));
