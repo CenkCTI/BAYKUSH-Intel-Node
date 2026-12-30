@@ -442,3 +442,20 @@ export async function processNode7ActivityBatch(input: {
   }
   return { queued, processed };
 }
+
+/** Staged historical reconciliation. Adopt cursor only after transaction commit.
+ * Restart from null on policy/capability changes or unknown commit outcome. */
+export async function replayActivityPage(client: PoolClient, cursor: string | null, limit: number, expectedPolicyId: string): Promise<{cursor:string|null;complete:boolean;queued:number}> {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 250) throw new Error("Invalid activity replay limit");
+  const policy=await client.query<{current_revision_id:string}>("SELECT current_revision_id FROM node7_derivation_policy_heads WHERE policy_key='CONVERGENCE' FOR SHARE");
+  if(policy.rows[0]?.current_revision_id!==expectedPolicyId) throw new Error("Activity replay policy changed");
+  const page=await client.query<PendingObservationRow>(`SELECT revision.id AS revision_id, revision.entity_type, revision.entity_key,
+    revision.observed_time,revision.observed_date::text,revision.time_precision,$3::uuid AS policy_revision_id
+    FROM entity_observation_revisions revision
+    WHERE ($1::uuid IS NULL OR revision.id>$1::uuid)
+    ORDER BY revision.id LIMIT $2`,[cursor,limit,expectedPolicyId]);
+  const eligible=await client.query<{entity_type:string}>("SELECT entity_type FROM node7_entity_capabilities WHERE convergence_enabled=true");
+  const types=new Set(eligible.rows.map(row=>row.entity_type));
+  const queued=await enqueueActivityRows(client,page.rows.filter(row=>types.has(row.entity_type)));
+  return {cursor:page.rows.at(-1)?.revision_id??cursor,complete:page.rows.length<limit,queued};
+}
