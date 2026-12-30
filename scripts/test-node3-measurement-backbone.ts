@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { enqueueCanonicalIdentities } from "../src/measurement/projection/incremental-canonical.js";
-import { LEGACY_CANONICAL_SELECT } from "../src/measurement/projection/candidate-sql.js";
+import { enqueueRawIdentities } from "../src/measurement/projection/incremental-raw.js";
+import { LEGACY_CANONICAL_SELECT, LEGACY_RAW_SELECT, RAW_MEASUREMENT_KEYS } from "../src/measurement/projection/candidate-sql.js";
 import { pool } from "../src/db/pool.js";
 import { applyMeasurementFactCandidate } from "../src/measurement/projection/runtime.js";
 import { makeCandidate } from "../src/measurement/projection/utils.js";
@@ -78,6 +79,27 @@ async function run(): Promise<void> {
     await client.query("ROLLBACK TO SAVEPOINT node8p_calculation_version");
     await client.query("RELEASE SAVEPOINT node8p_calculation_version");
     checks.push({check:"incremental-canonical-calculation-version-replay",accepted:true});
+    const rawInputs = await client.query<{id:string;source_key:string}>(
+      `SELECT raw.id,source.source_key FROM source_definitions source
+       CROSS JOIN LATERAL (SELECT id FROM raw_source_records WHERE source_definition_id=source.id ORDER BY id LIMIT 100) raw
+       WHERE EXISTS (SELECT 1 FROM measurement_definition_heads h JOIN measurement_definitions d ON d.id=h.active_definition_id
+         WHERE d.measurement_key=ANY($1::text[]) AND d.source_scope ? source.source_key)`, [[...RAW_MEASUREMENT_KEYS]]);
+    assert.equal(new Set(rawInputs.rows.map(row => row.source_key)).size, 2, "RAW parity requires KEV and EPSS fixtures");
+    const rawIds = rawInputs.rows.map(row => row.id);
+    await client.query("SAVEPOINT node8p_raw_parity");
+    const scopedRaw = LEGACY_RAW_SELECT.replace("WHERE source.enabled = true", "WHERE raw.id=ANY($3::uuid[]) AND source.enabled = true");
+    const rawExpected = await client.query(`SELECT * FROM (${scopedRaw}) AS candidates(calculation_id,target_kind,raw_id,source_id,projector_key,state)`, [[...RAW_MEASUREMENT_KEYS],5000,rawIds]);
+    assert.ok(rawExpected.rowCount, "RAW parity requires missing jobs");
+    assert.equal(await enqueueRawIdentities((sql, values) => client.query(sql, values), rawIds), rawExpected.rowCount);
+    const rawActual = await client.query(`SELECT measurement_calculation_id AS calculation_id,target_kind,raw_record_id AS raw_id,source_definition_id AS source_id,projector_key,state FROM measurement_projection_jobs WHERE raw_record_id=ANY($1::uuid[])`, [rawIds]);
+    const rawKey = (row:Record<string,unknown>) => JSON.stringify([row.calculation_id,row.target_kind,row.raw_id,row.source_id,row.projector_key,row.state]);
+    const rawKeys = new Set(rawActual.rows.map(rawKey));
+    assert.ok(rawExpected.rows.every(row => rawKeys.has(rawKey(row))));
+    assert.equal(await enqueueRawIdentities((sql, values) => client.query(sql, values), rawIds),0);
+    await client.query("ROLLBACK TO SAVEPOINT node8p_raw_parity");
+    await client.query("RELEASE SAVEPOINT node8p_raw_parity");
+    checks.push({check:"incremental-raw-legacy-parity-and-replay",accepted:true});
+
 
 
 
