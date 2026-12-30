@@ -78,6 +78,40 @@ async function main(): Promise<void> {
     [sourceDefinitionId],
   );
   assert.equal(canonicalCount.rows[0]?.count, 25);
+  const outbox = await pool.query<{ canonical_record_id: string }>(
+    `SELECT o.canonical_record_id FROM canonical_measurement_outbox o
+     JOIN canonical_evidence_records c ON c.id=o.canonical_record_id
+     WHERE c.source_definition_id=$1 AND o.processed_at IS NULL
+     ORDER BY o.canonical_record_id`, [sourceDefinitionId]);
+  assert.equal(outbox.rowCount, 25, "normalizer must publish every new canonical identity");
+  const ids = outbox.rows.map(row => row.canonical_record_id);
+  const a = await pool.connect();
+  const b = await pool.connect();
+  try {
+    await a.query("BEGIN");
+    await b.query("BEGIN");
+    const claim = `SELECT canonical_record_id FROM canonical_measurement_outbox
+      WHERE canonical_record_id=ANY($1::uuid[]) AND processed_at IS NULL
+      ORDER BY canonical_record_id LIMIT 10 FOR UPDATE SKIP LOCKED`;
+    const first = await a.query(claim, [ids]);
+    const second = await b.query(claim, [ids]);
+    assert.equal(first.rowCount, 10);
+    assert.equal(second.rowCount, 10);
+    assert.ok(second.rows.every(row => !first.rows.some(other => other.canonical_record_id === row.canonical_record_id)));
+    await a.query("UPDATE canonical_measurement_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE canonical_record_id=ANY($1::uuid[])", [first.rows.map(row => row.canonical_record_id)]);
+    await a.query("ROLLBACK");
+    await b.query("ROLLBACK");
+    const pending = await pool.query("SELECT canonical_record_id FROM canonical_measurement_outbox WHERE canonical_record_id=ANY($1::uuid[]) AND processed_at IS NULL", [ids]);
+    assert.equal(pending.rowCount, 25, "rollback must preserve pending events");
+    const replay = await pool.query("INSERT INTO canonical_measurement_outbox(canonical_record_id) SELECT unnest($1::uuid[]) ON CONFLICT DO NOTHING", [ids]);
+    assert.equal(replay.rowCount, 0, "duplicate events must be idempotent");
+  } finally {
+    await a.query("ROLLBACK").catch(() => undefined);
+    await b.query("ROLLBACK").catch(() => undefined);
+    a.release();
+    b.release();
+  }
+
 
   const provenance = await pool.query<{
     canonical_key: string;
