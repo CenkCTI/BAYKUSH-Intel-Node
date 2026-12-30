@@ -1,3 +1,5 @@
+import { withTransaction } from "../../db/pool.js";
+import { observeCommittedQueueTransition } from "../../runtime/worker-telemetry.js";
 import type { ProjectionInsertExecutor } from "./candidate-sql.js";
 
 // Staged primitive; caller must use an authorized transaction. Legacy discovery
@@ -27,4 +29,27 @@ export async function enqueueCanonicalIdentities(query: ProjectionInsertExecutor
   if (ids.length === 0) return 0;
   const result = await query(INCREMENTAL_CANONICAL_INSERT, [[...new Set(ids.map(id => id.toLowerCase()))]]);
   return result.rowCount ?? 0;
+}
+
+export async function drainCanonicalOutbox(limit = MAX_CANONICAL_ENQUEUE_IDS): Promise<number> {
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_CANONICAL_ENQUEUE_IDS) {
+    throw new Error("Invalid canonical outbox limit");
+  }
+  const result = await withTransaction(async (client) => {
+    const pending = await client.query<{ canonical_record_id: string }>(
+      `SELECT canonical_record_id FROM canonical_measurement_outbox
+       WHERE processed_at IS NULL
+       ORDER BY created_at, canonical_record_id
+       LIMIT $1 FOR UPDATE SKIP LOCKED`, [limit]);
+    const ids = pending.rows.map(row => row.canonical_record_id);
+    if (!ids.length) return { processed: 0, enqueued: 0 };
+    const enqueued = await enqueueCanonicalIdentities((sql, values) => client.query(sql, values), ids);
+    const acknowledged = await client.query(
+      `UPDATE canonical_measurement_outbox SET processed_at=GREATEST(clock_timestamp(),created_at)
+       WHERE canonical_record_id=ANY($1::uuid[]) AND processed_at IS NULL`, [ids]);
+    if (acknowledged.rowCount !== ids.length) throw new Error("Canonical outbox acknowledgement mismatch");
+    return { processed: ids.length, enqueued };
+  });
+  observeCommittedQueueTransition("committedEnqueued", result.enqueued);
+  return result.processed;
 }
