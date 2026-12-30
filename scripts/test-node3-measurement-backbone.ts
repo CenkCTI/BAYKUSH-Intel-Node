@@ -22,6 +22,18 @@ async function run(): Promise<void> {
   }
 
   await syncMeasurementRegistry();
+  // Actual registry restart: existing cursor rows must not change.
+  const registryCursors = () => pool.query(`
+    SELECT r.* FROM novelty_calculation_reconciliation r
+    JOIN measurement_definition_heads h ON h.active_calculation_id=r.measurement_calculation_id
+    WHERE h.measurement_key IN ('ioc.threatfox.first_seen_indicators','malware.malwarebazaar.first_seen_hashes')
+    ORDER BY r.measurement_calculation_id`);
+  const registryBefore=await registryCursors();
+  assert.equal(registryBefore.rowCount,2);
+  await syncMeasurementRegistry();
+  assert.deepEqual((await registryCursors()).rows,registryBefore.rows);
+  console.log("NODE8P unchanged registry activation preserves reconciliation state");
+
 
   const source = await pool.query<{ id: string }>(
     `SELECT id FROM source_definitions WHERE source_key='TEST_SYNTHETIC'`,
