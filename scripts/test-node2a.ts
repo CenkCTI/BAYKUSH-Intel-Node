@@ -28,6 +28,7 @@ async function resetSource(): Promise<string> {
     "DELETE FROM collection_work_units WHERE run_id IN (SELECT id FROM collection_runs WHERE source_definition_id = $1)",
     [sourceDefinitionId],
   );
+  await pool.query("DELETE FROM coverage_run_outbox WHERE collection_run_id IN (SELECT id FROM collection_runs WHERE source_definition_id=$1)", [sourceDefinitionId]);
   await pool.query("DELETE FROM collection_runs WHERE source_definition_id = $1", [sourceDefinitionId]);
   await pool.query(
     `UPDATE source_schedule_state
@@ -93,6 +94,7 @@ async function main(): Promise<void> {
   }
   const completedBootstrap = await latestRun(sourceDefinitionId);
   assert.equal(completedBootstrap.state, "SUCCEEDED");
+  assert.equal((await pool.query("SELECT collection_run_id FROM coverage_run_outbox WHERE collection_run_id=$1 AND processed_at IS NULL",[completedBootstrap.id])).rowCount,1);
 
   const queued = await pool.query<{ count: number }>(
     `SELECT count(*)::int AS count FROM normalization_jobs
@@ -213,6 +215,24 @@ async function main(): Promise<void> {
   assert.equal(liveRun.trigger, "SCHEDULED");
   assert.equal(liveRun.purpose, "LIVE_INCREMENTAL");
 
+  const coverage = await pool.connect();
+  try {
+    await coverage.query("BEGIN");
+    for (const state of ["SUCCEEDED","FAILED","PARTIAL","CANCELLED"]) {
+      await coverage.query("SAVEPOINT coverage_state");
+      await coverage.query("UPDATE collection_runs SET state=$2,finished_at=now() WHERE id=$1",[liveRun.id,state]);
+      assert.equal((await coverage.query("SELECT collection_run_id FROM coverage_run_outbox WHERE collection_run_id=$1",[liveRun.id])).rowCount,1);
+      await coverage.query("UPDATE collection_runs SET state=state WHERE id=$1",[liveRun.id]);
+      assert.equal((await coverage.query("SELECT collection_run_id FROM coverage_run_outbox WHERE collection_run_id=$1",[liveRun.id])).rowCount,1);
+      await coverage.query("ROLLBACK TO SAVEPOINT coverage_state");
+      await coverage.query("RELEASE SAVEPOINT coverage_state");
+      assert.equal((await coverage.query("SELECT collection_run_id FROM coverage_run_outbox WHERE collection_run_id=$1",[liveRun.id])).rowCount,0);
+    }
+    await coverage.query("ROLLBACK");
+  } finally {
+    await coverage.query("ROLLBACK").catch(()=>undefined);
+    coverage.release();
+  }
   await setSourceEnabled(sourceKey, false);
   await pool.query("DELETE FROM collection_runs WHERE id = $1", [liveRun.id]);
   console.log("NODE-2A production foundation acceptance passed");
