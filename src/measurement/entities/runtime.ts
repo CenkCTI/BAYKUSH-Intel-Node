@@ -1,4 +1,5 @@
 import type { PoolClient } from "pg";
+import { DirtyBucketAccumulator } from "../projection/runtime.js";
 import { retractMeasurementFactByIdentity } from "../projection/retractions.js";
 import type {
   AcquisitionBasis,
@@ -45,19 +46,8 @@ async function recomputeEntityHistory(input: {
   entityKey: string;
   acquisitionBasis: AcquisitionBasis;
   canonicalRecordId: string;
+  dirtyBuckets: DirtyBucketAccumulator;
 }): Promise<ChangedEntityHistory | null> {
-  await input.client.query(
-    `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`,
-    [`${input.entityType}:${input.entityKey}`],
-  );
-
-  // Serialize retractions with novelty consumers before touching fact heads.
-  await input.client.query(
-    `SELECT current_revision_id FROM entity_history_heads
-     WHERE entity_type=$1 AND entity_key=$2 FOR UPDATE`,
-    [input.entityType, input.entityKey],
-  );
-
   const observations = await input.client.query<{
     observation_key: string;
     current_revision_id: string;
@@ -112,6 +102,7 @@ async function recomputeEntityHistory(input: {
           sourceDefinitionId: prior.first_source_definition_id,
           canonicalRecordId: input.canonicalRecordId,
           reason: "ENTITY_HISTORY_NO_LONGER_ACTIVE",
+          dirtyBuckets: input.dirtyBuckets,
         });
       }
       await input.client.query(
@@ -158,6 +149,7 @@ async function recomputeEntityHistory(input: {
         sourceDefinitionId: prior.first_source_definition_id,
         canonicalRecordId: input.canonicalRecordId,
         reason: "ENTITY_FIRST_SOURCE_CHANGED",
+        dirtyBuckets: input.dirtyBuckets,
       });
     }
   }
@@ -336,9 +328,17 @@ async function retractMissingObservations(input: {
 export async function processEntityObservations(input: {
   client: PoolClient;
   canonical: CanonicalProjectionInput;
+  dirtyBuckets?: DirtyBucketAccumulator;
 }): Promise<ChangedEntityHistory[]> {
   const projector = measurementSourceProjectors.get(input.canonical.sourceKey);
   if (!projector) return [];
+  // Pin calculation identities before any history or retraction locks.
+  await input.client.query(`SELECT measurement_key FROM measurement_definition_heads
+    WHERE measurement_key IN ('ioc.threatfox.first_seen_indicators','malware.malwarebazaar.first_seen_hashes')
+    ORDER BY measurement_key FOR SHARE`);
+  // Serialize revisions for the same source observation identity.
+  await input.client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1,0))`,
+    [`measurement-observation:${input.canonical.sourceDefinitionId}:${input.canonical.sourceRecordId}`]);
 
   const observations = projector.projectEntityObservations(input.canonical);
   const currentBasis = acquisitionBasis(input.canonical.trigger, input.canonical.purpose);
@@ -442,15 +442,29 @@ export async function processEntityObservations(input: {
     });
   }
 
+  const entities=[...changedEntities.values()];
+  // PostgreSQL collation defines the shared lock order used by all consumers.
+  const ordered=entities.length>1 ? (await input.client.query<{entityType:string;entityKey:string}>(`
+    SELECT entity_type AS "entityType",entity_key AS "entityKey"
+    FROM unnest($1::text[],$2::text[]) AS e(entity_type,entity_key)
+    ORDER BY entity_type,entity_key`,[entities.map(e=>e.entityType),entities.map(e=>e.entityKey)])).rows : entities;
+  for (const entity of ordered) {
+    await input.client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1,0))`,[`${entity.entityType}:${entity.entityKey}`]);
+    await input.client.query(`SELECT current_revision_id FROM entity_history_heads
+      WHERE entity_type=$1 AND entity_key=$2 FOR UPDATE`,[entity.entityType,entity.entityKey]);
+  }
+  const dirtyBuckets=input.dirtyBuckets??new DirtyBucketAccumulator(false);
   const output: ChangedEntityHistory[] = [];
-  for (const entity of changedEntities.values()) {
+  for (const entity of ordered) {
     const changed = await recomputeEntityHistory({
       client: input.client,
       ...entity,
       acquisitionBasis: currentBasis,
       canonicalRecordId: input.canonical.id,
+      dirtyBuckets,
     });
     if (changed) output.push(changed);
   }
+  if (!input.dirtyBuckets) await dirtyBuckets.flush(input.client);
   return output;
 }

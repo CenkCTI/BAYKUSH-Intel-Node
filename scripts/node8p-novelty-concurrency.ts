@@ -6,7 +6,8 @@ import { config } from "../src/config.js";
 import { pool } from "../src/db/pool.js";
 import { aggregationQueueDepth, aggregationTick } from "../src/measurement/aggregation/engine.js";
 import { applyMeasurementFactCandidate, DirtyBucketAccumulator } from "../src/measurement/projection/runtime.js";
-import { makeCandidate } from "../src/measurement/projection/utils.js";
+import { processEntityObservations } from "../src/measurement/entities/runtime.js";
+import { makeCandidate, sha256 } from "../src/measurement/projection/utils.js";
 import { drainNoveltyOutboxTransaction, reconcileNoveltyCalculationTransaction } from "../src/measurement/entities/novelty.js";
 
 const measurement = "ioc.threatfox.first_seen_indicators";
@@ -193,6 +194,90 @@ async function testCommittedHistoryReplacement(calculation: string, day: Date, r
   await aggregatePair(calculation,[day],1);
 }
 
+// Exercise the real history writer with two reversed input entities. Hold
+// the first sorted head, then prove the waiting writer has NOT locked the
+// second. The synthetic canonical/raw evidence and new history roll back.
+async function testRealWriterOrdering(calculation:string, day:Date) {
+  const guard=await pool.connect();
+  const writer=await pool.connect();
+  const owner=await pool.connect();
+  try {
+    await guard.query("BEGIN");
+    await guard.query("SELECT entity_history_revision_id FROM entity_novelty_outbox WHERE processed_at IS NULL FOR UPDATE");
+    const ids=await seedPair(writer,[day,day]);
+    const sorted=await owner.query<{id:string;entity_key:string}>(`
+      SELECT id,entity_key FROM entity_history_revisions WHERE id=ANY($1::uuid[]) ORDER BY entity_type,entity_key`,[ids]);
+    const [first,second]=sorted.rows;
+    assert.ok(first&&second);
+    await beginWorker(owner);
+    await beginWorker(writer);
+    assert.equal((await owner.query("SELECT 1 FROM entity_history_heads WHERE current_revision_id=$1 FOR UPDATE",[first.id])).rowCount,1);
+    const sourceRecordId="node8p-real-writer-"+randomUUID();
+    const entities=[second,first].map(row=>({kind:"DOMAIN",key:row.entity_key,label:row.entity_key}));
+    const payload={fixture:sourceRecordId,entities};
+    const raw=await writer.query<{id:string;source_definition_id:string}>(`
+      INSERT INTO raw_source_records(source_definition_id,collection_run_id,collection_work_unit_id,source_record_id,payload_sha256,payload,received_at,effective_at,adapter_version)
+      SELECT r.source_definition_id,r.collection_run_id,r.collection_work_unit_id,$1,$2,$3::jsonb,$4,$4,r.adapter_version
+      FROM raw_source_records r JOIN source_definitions s ON s.id=r.source_definition_id WHERE s.source_key='THREATFOX'
+      LIMIT 1 RETURNING id,source_definition_id`,[sourceRecordId,sha256(payload),JSON.stringify(payload),day]);
+    const input=raw.rows[0];
+    assert.ok(input);
+    const normalizedSha256=sha256({entities,day:day.toISOString()});
+    const canonical=await writer.query<{id:string}>(`
+      INSERT INTO canonical_evidence_records(raw_record_id,source_definition_id,source_record_id,upstream_origin_key,canonical_key,record_kind,
+        received_at,effective_at,entities,facts,semantic_boundary,adapter_version,normalization_version,semantic_contract_version,normalized_sha256)
+      SELECT $1,$2,$3,$3,$3,'IOC_REPORT',$4,$4,$5::jsonb,'[]'::jsonb,c.semantic_boundary,c.adapter_version,c.normalization_version,c.semantic_contract_version,$6
+      FROM canonical_evidence_records c WHERE c.source_definition_id=$2 LIMIT 1 RETURNING id`,
+      [input.id,input.source_definition_id,sourceRecordId,day,JSON.stringify(entities),normalizedSha256]);
+    const canonicalId=canonical.rows[0]?.id;
+    assert.ok(canonicalId);
+    const pids=await Promise.all([owner,writer].map(async c=>(await c.query("SELECT pg_backend_pid() AS pid")).rows[0].pid));
+    const pending=Promise.allSettled([processEntityObservations({client:writer,canonical:{
+      id:canonicalId,rawRecordId:input.id,sourceDefinitionId:input.source_definition_id,sourceKey:"THREATFOX",sourceRecordId,
+      recordKind:"IOC_REPORT",canonicalKey:sourceRecordId,receivedAt:day.toISOString(),publishedAt:null,effectiveAt:day.toISOString(),
+      upstreamUpdatedAt:null,entities,facts:[],normalizedSha256,sourceRevisionNumber:1,trigger:"TEST",purpose:"LIVE_INCREMENTAL",
+    }})]);
+    try {
+      let blocked=false;
+      const deadline=performance.now()+1500;
+      do {
+        await guard.query("SELECT pg_stat_clear_snapshot()");
+        const result=await guard.query(`SELECT 1 FROM pg_stat_activity WHERE pid=$2::int AND $1::int=ANY(pg_blocking_pids($2::int))
+          AND query ILIKE '%SELECT current_revision_id FROM entity_history_heads%'`,pids);
+        if(result.rowCount){blocked=true;break;}
+        await delay(2);
+      } while(performance.now()<deadline);
+      assert.ok(blocked,"real writer must wait for the first ordered head");
+      await guard.query("SAVEPOINT node8p_second_head");
+      assert.equal((await guard.query("SELECT 1 FROM entity_history_heads WHERE current_revision_id=$1 FOR UPDATE NOWAIT",[second.id])).rowCount,1);
+      await guard.query("ROLLBACK TO SAVEPOINT node8p_second_head");
+      await guard.query("RELEASE SAVEPOINT node8p_second_head");
+    } finally {
+      await owner.query("ROLLBACK");
+      const [result]=await pending;
+      if(result.status==="rejected") throw result.reason;
+      assert.equal(result.value.length,2);
+    }
+    const replacement=await writer.query<{id:string}>(`
+      SELECT h.current_revision_id AS id FROM entity_history_heads h
+      JOIN entity_history_revisions r ON r.id=h.current_revision_id
+      WHERE r.supersedes_id=ANY($1::uuid[])`,[ids]);
+    assert.equal(replacement.rowCount,2);
+    const replacementIds=replacement.rows.map(row=>row.id);
+    assert.equal((await writer.query("SELECT 1 FROM entity_novelty_outbox WHERE entity_history_revision_id=ANY($1::uuid[])",[replacementIds])).rowCount,2);
+    await writer.query("ROLLBACK");
+    assert.equal((await guard.query("SELECT 1 FROM entity_history_revisions WHERE id=ANY($1::uuid[])",[replacementIds])).rowCount,0);
+    assert.equal((await guard.query("SELECT 1 FROM entity_history_heads WHERE current_revision_id=ANY($1::uuid[])",[ids])).rowCount,2);
+    await beginWorker(owner);
+    await commitOne(owner,2,true);
+    assert.equal((await guard.query("SELECT 1 FROM entity_history_measurement_receipts WHERE entity_history_revision_id=ANY($1::uuid[]) AND measurement_calculation_id=$2",[ids,calculation])).rowCount,2);
+    console.log("NODE8P_NOVELTY_REAL_WRITER_ORDER "+JSON.stringify({entities:2,blockedFirst:true,secondUnlocked:true,writerRollback:true,receipts:2}));
+  } finally {
+    for(const c of [writer,owner,guard]) {await c.query("ROLLBACK").catch(()=>{});c.release();}
+  }
+  await aggregatePair(calculation,[day],2);
+}
+
 async function commitOne(client: PoolClient, batch: number, coalesce: boolean) {
   try {
     assert.equal(await drainNoveltyOutboxTransaction(client, batch, coalesce), batch);
@@ -333,8 +418,8 @@ async function testRevisionCoalescing(calculation: string) {
     });
     const baseline=await snapshot();
     assert.equal(baseline.buckets.length,3);
-    const run=async(coalesce:boolean)=>{
-      const accumulator=coalesce?new DirtyBucketAccumulator():undefined;
+    const run=async(coalesce:boolean,sorted=false)=>{
+      const accumulator=coalesce||sorted?new DirtyBucketAccumulator(coalesce):undefined;
       assert.equal(await apply(same,accumulator),true);
       assert.equal(await apply(same,accumulator),false);
       assert.equal(await apply(moved,accumulator),true);
@@ -351,6 +436,9 @@ async function testRevisionCoalescing(calculation: string) {
       assert.equal(row.lease_owner,null);
       assert.equal(row.lease_expires_at,null);
     }
+    await client.query("ROLLBACK TO SAVEPOINT revision_baseline");
+    assert.deepEqual(await snapshot(),baseline);
+    assert.deepEqual(await run(false,true),legacy);
     await client.query("ROLLBACK TO SAVEPOINT revision_baseline");
     assert.deepEqual(await snapshot(),baseline);
     assert.deepEqual(await run(true),legacy);
@@ -376,6 +464,7 @@ export async function testConcurrentNoveltyFacts() {
   const nextDay = () => new Date(Date.UTC(2025, 0, day++));
   await testCommittedHistoryReplacement(calculation,nextDay());
   await testCommittedHistoryReplacement(calculation,nextDay(),true);
+  await testRealWriterOrdering(calculation,nextDay());
   const rounds = 6;
   for (let round = 0; round <= rounds; round++) {
     for (const shared of round % 2 === 0 ? [true, false] : [false, true]) {

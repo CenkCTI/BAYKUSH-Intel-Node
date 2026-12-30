@@ -304,6 +304,7 @@ type DirtyBucket = { calculationId: string; granularity: string; start: string; 
 /** Transaction-local candidate. Flush once before commit; never reuse across transactions. */
 export class DirtyBucketAccumulator {
   private readonly buckets = new Map<string, DirtyBucket>();
+  constructor(private readonly coalesce = true) {}
 
   add(bucket: DirtyBucket): void {
     const key = JSON.stringify([bucket.calculationId,bucket.granularity,bucket.start]);
@@ -316,7 +317,8 @@ export class DirtyBucketAccumulator {
     for (const key of [...this.buckets.keys()].sort()) {
       const bucket = this.buckets.get(key);
       if (!bucket) throw new Error("Missing accumulated dirty bucket");
-      await writeDirtyBucket(client,bucket);
+      if (this.coalesce) await writeDirtyBucket(client,bucket);
+      else for (const reason of bucket.reasons) await writeDirtyBucket(client,{...bucket,reasons:[reason]});
     }
     this.buckets.clear();
   }
@@ -523,6 +525,9 @@ async function persistSuccess(input: {
   const committed = await withTransaction(async (client) => {
     await assertLease(client, input.job.id, input.workerId);
     let written = 0;
+    const dirtyBuckets = new DirtyBucketAccumulator(false);
+    // Entity history locks precede fact and bucket locks throughout projection.
+    if (input.canonical) await processEntityObservations({ client, canonical: input.canonical, dirtyBuckets });
 
     for (const candidate of input.candidates) {
       if (candidate.measurementKey !== input.job.measurementKey) {
@@ -536,13 +541,12 @@ async function persistSuccess(input: {
         canonicalRecordId: input.canonical?.id ?? null,
         rawRecordId: input.raw?.id ?? null,
         previousRawRecordId: input.raw?.previousRawRecord?.id ?? null,
+        dirtyBuckets,
       });
       if (changed) written += 1;
     }
 
-    if (input.canonical) {
-      await processEntityObservations({ client, canonical: input.canonical });
-    }
+    await dirtyBuckets.flush(client);
 
     const updated = await client.query(
       `UPDATE measurement_projection_jobs

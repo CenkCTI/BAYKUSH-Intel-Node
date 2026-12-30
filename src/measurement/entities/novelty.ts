@@ -100,7 +100,9 @@ export async function syncNoveltyFacts(limit = 100): Promise<number> {
         WHERE entity_history_revision_id=$1 AND measurement_calculation_id=$2`,
         [row.history_revision_id, row.calculation_id]);
       if (receipt.rowCount) return false;
-      await applyNoveltyRow(client, row);
+      const dirtyBuckets = new DirtyBucketAccumulator(false);
+      await applyNoveltyRow(client, row, dirtyBuckets);
+      await dirtyBuckets.flush(client);
       return true;
     });
 
@@ -192,14 +194,24 @@ export async function drainNoveltyOutboxTransaction(client: PoolClient, limit: n
       ))
     ORDER BY event.created_at, event.entity_history_revision_id
     LIMIT $1 FOR UPDATE OF event SKIP LOCKED`, [limit,activeKeys.has('ioc.threatfox.first_seen_indicators'),activeKeys.has('malware.malwarebazaar.first_seen_hashes')]);
-  const dirtyBuckets = coalesce ? new DirtyBucketAccumulator() : undefined;
-  let processed = 0;
-  for (const event of claimed.rows) {
+  const dirtyBuckets = new DirtyBucketAccumulator(coalesce);
+  // Claim FIFO, but acquire all current history locks in the same entity
+  // ordering as writers and reconciliation before touching facts or buckets.
+  const ordered = claimed.rows.length > 1 ? (await client.query<{entity_history_revision_id:string}>(`
+    SELECT id AS entity_history_revision_id FROM entity_history_revisions
+    WHERE id=ANY($1::uuid[]) ORDER BY entity_type,entity_key,id`,
+    [claimed.rows.map(row=>row.entity_history_revision_id)])).rows : claimed.rows;
+  const currentIds=new Set<string>();
+  for (const event of ordered) {
     const head = await client.query(`
       SELECT current_revision_id FROM entity_history_heads
       WHERE current_revision_id=$1 FOR UPDATE`, [event.entity_history_revision_id]);
+    if (head.rowCount) currentIds.add(event.entity_history_revision_id);
+  }
+  let processed = 0;
+  for (const event of claimed.rows) {
     // Missing current revision is obsolete; history revisions are immutable.
-    if (head.rowCount) {
+    if (currentIds.has(event.entity_history_revision_id)) {
       const rows = await client.query<NoveltyRow>(`SELECT h.current_revision_id AS history_revision_id,
             h.entity_key,h.entity_type,h.first_seen_time,h.first_seen_date::text,
             h.first_source_definition_id,source.source_key AS first_source_key,
@@ -260,7 +272,7 @@ export async function drainNoveltyOutboxTransaction(client: PoolClient, limit: n
     if (ack.rowCount !== 1) throw new Error("Novelty outbox acknowledgement mismatch");
     processed += 1;
   }
-  await dirtyBuckets?.flush(client);
+  await dirtyBuckets.flush(client);
   return processed;
 }
 
@@ -293,6 +305,7 @@ export async function reconcileNoveltyCalculationTransaction(client: PoolClient,
       OR ($4='malware.malwarebazaar.first_seen_hashes' AND s.source_key='MALWAREBAZAAR' AND h.entity_type='HASH' AND h.entity_key LIKE 'sha256:%'))
     ORDER BY h.entity_type,h.entity_key LIMIT $3 FOR UPDATE OF h`,
     [job.cursor_entity_type,job.cursor_entity_key,limit,job.measurement_key]);
+  const dirtyBuckets = new DirtyBucketAccumulator(false);
   for (const entity of selectedHeads.rows) {
     // Read under the acquired lock using a fresh READ COMMITTED statement.
     const rows=await client.query<NoveltyRow>(`
@@ -309,8 +322,9 @@ export async function reconcileNoveltyCalculationTransaction(client: PoolClient,
     const row=rows.rows[0];
     if (!row) continue;
     const receipt=await client.query(`SELECT 1 FROM entity_history_measurement_receipts WHERE entity_history_revision_id=$1 AND measurement_calculation_id=$2`,[row.history_revision_id,row.calculation_id]);
-    if (!receipt.rowCount) await applyNoveltyRow(client,row);
+    if (!receipt.rowCount) await applyNoveltyRow(client,row,dirtyBuckets);
   }
+  await dirtyBuckets.flush(client);
   const last=selectedHeads.rows[selectedHeads.rows.length-1];
   await client.query(`UPDATE novelty_calculation_reconciliation SET
     state=CASE WHEN $4 THEN 'COMPLETE' ELSE 'RUNNING' END,

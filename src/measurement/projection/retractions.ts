@@ -1,4 +1,5 @@
 import type { PoolClient } from "pg";
+import type { DirtyBucketAccumulator } from "./runtime.js";
 import { canonicalJsonStringify } from "../../runtime/raw-record.js";
 import { getMeasurementRegistration } from "../registry.js";
 import { bucketForDate, bucketForInstant } from "../time.js";
@@ -10,6 +11,7 @@ async function markOldBucketDirty(input: {
   measurementKey: string;
   eventTime: Date | null;
   eventDate: string | null;
+  dirtyBuckets?: DirtyBucketAccumulator;
 }): Promise<void> {
   const registration = getMeasurementRegistration(input.measurementKey);
   if (!registration) throw new Error(`Unknown measurement ${input.measurementKey}`);
@@ -21,6 +23,10 @@ async function markOldBucketDirty(input: {
       ? bucketForDate(input.eventDate)
       : bucketForInstant(input.eventTime as Date, granularity);
 
+    if(input.dirtyBuckets) {
+      input.dirtyBuckets.add({calculationId:input.calculationId,granularity,start:bucket.start,end:bucket.end,reasons:["FACT_RETRACTED"]});
+      continue;
+    }
     await input.client.query(
       `INSERT INTO measurement_dirty_buckets(
          measurement_calculation_id,granularity,bucket_start,bucket_end,
@@ -44,6 +50,7 @@ export async function retractMeasurementFactByIdentity(input: {
   sourceDefinitionId: string;
   canonicalRecordId: string;
   reason: string;
+  dirtyBuckets?: DirtyBucketAccumulator;
 }): Promise<boolean> {
   const definition = await input.client.query<{ active_calculation_id: string }>(
     `SELECT active_calculation_id
@@ -140,6 +147,7 @@ export async function retractMeasurementFactByIdentity(input: {
     measurementKey: input.measurementKey,
     eventTime: prior.event_time,
     eventDate: prior.event_date,
+    ...(input.dirtyBuckets ? {dirtyBuckets:input.dirtyBuckets} : {}),
   });
   return true;
 }
