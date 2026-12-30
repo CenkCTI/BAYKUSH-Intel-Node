@@ -1,3 +1,6 @@
+import assert from "node:assert/strict";
+import { enqueueCanonicalIdentities } from "../src/measurement/projection/incremental-canonical.js";
+import { LEGACY_CANONICAL_SELECT } from "../src/measurement/projection/candidate-sql.js";
 import { pool } from "../src/db/pool.js";
 import { applyMeasurementFactCandidate } from "../src/measurement/projection/runtime.js";
 import { makeCandidate } from "../src/measurement/projection/utils.js";
@@ -40,6 +43,27 @@ async function run(): Promise<void> {
   const checks: CheckResult[] = [];
   try {
     await client.query("BEGIN");
+    const inputs = await client.query<{id: string}>(
+      "SELECT id FROM canonical_evidence_records WHERE source_definition_id=$1 ORDER BY id LIMIT 250",
+      [sourceDefinitionId]);
+    const ids = inputs.rows.map(row => row.id);
+    assert.ok(ids.length > 0, "canonical parity requires NODE2A fixtures");
+    await client.query("UPDATE source_definitions SET enabled=true WHERE id=$1", [sourceDefinitionId]);
+    const scopedLegacy = LEGACY_CANONICAL_SELECT.replace("WHERE source.enabled = true", "WHERE canonical.id=ANY($2::uuid[]) AND source.enabled = true");
+    const expected = await client.query(`SELECT * FROM (${scopedLegacy}) AS candidates(calculation_id,target_kind,canonical_id,source_id,projector_key,state)`, [5000,ids]);
+    assert.ok(expected.rowCount, "parity fixture must contain eligible missing jobs");
+    const count = await enqueueCanonicalIdentities((sql, values) => client.query(sql, values), ids);
+    assert.equal(count, expected.rowCount);
+    const actual = await client.query(
+      `SELECT measurement_calculation_id AS calculation_id,target_kind,canonical_record_id AS canonical_id,
+       source_definition_id AS source_id,projector_key,state FROM measurement_projection_jobs
+       WHERE canonical_record_id=ANY($1::uuid[])`, [ids]);
+    const key = (row: Record<string, unknown>) => JSON.stringify([row.calculation_id,row.target_kind,row.canonical_id,row.source_id,row.projector_key,row.state]);
+    const actualKeys = new Set(actual.rows.map(key));
+    assert.ok(expected.rows.every(row => actualKeys.has(key(row))), "legacy job identity parity");
+    assert.equal(await enqueueCanonicalIdentities((sql, values) => client.query(sql, values), ids), 0);
+    checks.push({check:"incremental-canonical-legacy-parity-and-replay",accepted:true});
+
 
     const first = makeCandidate({
       measurementKey: "internal.synthetic.events",
