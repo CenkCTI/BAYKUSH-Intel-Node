@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { Client } from "pg";
-import { NOVELTY_RECONCILIATION_HEADS_SQL } from "../src/measurement/entities/novelty-sql.js";
+import { NOVELTY_RECONCILIATION_HEADS_FIRST_SQL, NOVELTY_RECONCILIATION_HEADS_AFTER_SQL } from "../src/measurement/entities/novelty-sql.js";
 const url=new URL(process.env.DATABASE_URL??"");
 assert.equal(process.env.NODE8P_SQL_FIXTURE_CONFIRMED,"true");
 assert.ok(["localhost","127.0.0.1","[::1]"].includes(url.hostname));
@@ -55,14 +55,15 @@ try {
  INSERT INTO novelty_keyset_heads
  SELECT 'HASH','sha256:'||lpad(g::text,64,'0'),3 FROM generate_series(1,1000) g;
  ANALYZE pg_temp.novelty_keyset_heads; ANALYZE pg_temp.novelty_keyset_sources`);
- const keyset=NOVELTY_RECONCILIATION_HEADS_SQL
-   .replaceAll("entity_history_heads","pg_temp.novelty_keyset_heads")
+ const isolate=(sql:string)=>sql.replaceAll("entity_history_heads","pg_temp.novelty_keyset_heads")
    .replaceAll("source_definitions","pg_temp.novelty_keyset_sources");
- type Plan = { "Node Type":string; "Index Name"?:string; "Actual Rows":number; "Actual Loops":number; Plans?:Plan[] };
+ const firstSql=isolate(NOVELTY_RECONCILIATION_HEADS_FIRST_SQL),afterSql=isolate(NOVELTY_RECONCILIATION_HEADS_AFTER_SQL);
+ type Plan = { "Node Type":string; "Index Name"?:string; "Index Cond"?:string; "Filter"?:string; "Rows Removed by Filter"?:number; "Actual Rows":number; "Actual Loops":number; Plans?:Plan[] };
  const flatten=(plan:Plan):Plan[]=>[plan,...(plan.Plans??[]).flatMap(flatten)];
  for(const cursor of [0,90000,99800,100000]){
    const key=cursor===0?null:"node8p-key-"+String(cursor).padStart(6,"0")+".invalid";
-   const params=[key===null?null:"DOMAIN",key,100,"ioc.threatfox.first_seen_indicators"];
+   const keyset=key===null?firstSql:afterSql;
+   const params=key===null?["DOMAIN","THREATFOX",100]:["DOMAIN","THREATFOX",100,key];
    const result=await db.query<{entity_type:string;entity_key:string}>(keyset,params);
    const expected=Array.from({length:Math.min(100,(100000-cursor)/2)},(_,i)=>({
      entity_type:"DOMAIN",entity_key:"node8p-key-"+String(cursor+2+2*i).padStart(6,"0")+".invalid"
@@ -72,12 +73,14 @@ try {
    for(let round=0;round<5;round++){
      const plan=(await db.query("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON, TIMING OFF) "+keyset,params)).rows[0]["QUERY PLAN"][0];
      assert.equal(plan.Plan["Actual Rows"],expected.length);
+     const nodes=flatten(plan.Plan);
+     assert.ok(nodes.some(node=>node["Index Name"]==="novelty_keyset_heads_pkey" && (!key || node["Index Cond"]?.includes("entity_key"))),"keyset must seek by entity key, not filter the scanned prefix");
      samples.push({executionMs:plan["Execution Time"],localHit:plan.Plan["Local Hit Blocks"]??0,localRead:plan.Plan["Local Read Blocks"]??0,
-       tempWritten:plan.Plan["Temp Written Blocks"]??0,nodes:flatten(plan.Plan).map(node=>({type:node["Node Type"],index:node["Index Name"],rows:node["Actual Rows"],loops:node["Actual Loops"]}))});
+       tempWritten:plan.Plan["Temp Written Blocks"]??0,nodes:flatten(plan.Plan).map(node=>({type:node["Node Type"],index:node["Index Name"],indexCond:node["Index Cond"],filter:node["Filter"],removed:node["Rows Removed by Filter"],rows:node["Actual Rows"],loops:node["Actual Loops"]}))});
    }
    console.log("NODE8P_NOVELTY_KEYSET "+JSON.stringify({history:101000,cursor,expected:expected.length,samples}));
  }
- const mb=await db.query(keyset,["HASH","sha256:"+String(900).padStart(64,"0"),100,"malware.malwarebazaar.first_seen_hashes"]);
+ const mb=await db.query(afterSql,["HASH","MALWAREBAZAAR",100,"sha256:"+String(900).padStart(64,"0")]);
  assert.equal(mb.rowCount,100);
  assert.equal(mb.rows[0]?.entity_key,"sha256:"+String(901).padStart(64,"0"));
 } finally {try{await db.query("ROLLBACK");}finally{await db.end();}}

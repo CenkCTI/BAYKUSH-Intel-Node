@@ -441,6 +441,16 @@ async function run(): Promise<void> {
     checks.push({check:"novelty-runtime-batch-scaling",accepted:true});
     // Reuse the deterministic history fixture; isolate cursor selection in this rolled-back transaction.
     await client.query("ROLLBACK TO SAVEPOINT node8p_novelty_fact_drain");
+    const crossType=await client.query<{id:string}>(`
+      INSERT INTO entity_history_revisions(entity_key,entity_type,revision_number,first_seen_time,last_seen_time,
+        first_source_definition_id,last_source_definition_id,observation_count,source_count,revision_acquisition_basis,input_fingerprint)
+      SELECT v.entity_key,v.entity_type,1,now(),now(),$1,$1,1,1,'LIVE_INCREMENTAL',repeat('c',64)
+      FROM (VALUES ('sha256:'||repeat('c',64),'HASH'),('192.0.2.250','IP'),('https://node8p-keyset.invalid/','URL')) v(entity_key,entity_type)
+      RETURNING id`,[ns]);
+    const crossTypeIds=crossType.rows.map(row=>row.id);
+    assert.equal(crossTypeIds.length,3);
+    await client.query(`INSERT INTO entity_history_heads(entity_key,entity_type,current_revision_id,first_seen_time,first_seen_date,last_seen_time,last_seen_date,first_source_definition_id,last_source_definition_id,observation_count,source_count,revision_acquisition_basis)
+      SELECT entity_key,entity_type,id,first_seen_time,first_seen_date,last_seen_time,last_seen_date,first_source_definition_id,last_source_definition_id,observation_count,source_count,revision_acquisition_basis FROM entity_history_revisions WHERE id=ANY($1::uuid[])`,[crossTypeIds]);
     await client.query("UPDATE novelty_calculation_reconciliation SET state='COMPLETE',completed_at=now()");
     await client.query(`UPDATE novelty_calculation_reconciliation SET state='PENDING',completed_at=NULL,
       cursor_entity_type=NULL,cursor_entity_key=NULL WHERE measurement_calculation_id=$1`,[nc]);
@@ -465,6 +475,8 @@ async function run(): Promise<void> {
       assert.ok(await reconcileNoveltyCalculationTransaction(client,100)<=100);
     }
     assert.equal((await cursor()).state,"COMPLETE");
+    assert.equal((await client.query("SELECT 1 FROM entity_history_measurement_receipts WHERE entity_history_revision_id=ANY($1::uuid[]) AND measurement_calculation_id=$2",[crossTypeIds,nc])).rowCount,3);
+    checks.push({check:"novelty-reconciliation-cross-type-keyset",accepted:true});
     assert.equal((await receiptCount()).rowCount,1);
     assert.equal((await inputCount()).rowCount,1);
     assert.equal(await reconcileNoveltyCalculationTransaction(client,100),0);

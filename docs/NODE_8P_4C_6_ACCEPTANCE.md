@@ -27,6 +27,8 @@ Run `npm run test:node3` with `NODE3_ACCEPTANCE_CONFIRMED=true` only in a freshl
 
 - CI #473 (`82a869d`): real writer with reversed entity order waited on the first head while the second remained unlocked; rollback preserved both old outbox events and subsequent receipts. All producer, consumer and reconciliation dirty writes are deferred to a common sorted flush. Non-coalesced mode still writes each reason separately; direct, ordered and coalesced snapshots match.
 
+- CI #474 (`2b50793`): all tests passed, including 101k-row keyset plan fixture, but late cursor median 10.671–11.552 ms vs first page 0.053 ms exposed prefix scanning despite index use. The subsequent candidate replaces broad type predicates with independent typed cursor seeks and asserts entity-key index conditions; final validation is required.
+
 ## Open gates
 - Coverage re-evaluation after an already completed run is reopened is not implemented by either legacy or incremental job identity; separate policy decision before cutover.
 - Historical reconciliation keyset plan under restored workload. `NODE8P_NOVELTY_KEYSET` measures the real selection SQL against a synthetic 101,000-row indexed fixture; records five samples per cursor, exact selected keys, buffer and plan node counters. Not a restored workload result.

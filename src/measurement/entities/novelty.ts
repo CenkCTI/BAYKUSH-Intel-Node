@@ -1,5 +1,5 @@
 import type { PoolClient } from "pg";
-import { NOVELTY_RECONCILIATION_HEADS_SQL } from "./novelty-sql.js";
+import { NOVELTY_RECONCILIATION_HEADS_FIRST_SQL, NOVELTY_RECONCILIATION_HEADS_AFTER_SQL } from "./novelty-sql.js";
 import { pool, withTransaction } from "../../db/pool.js";
 import { applyMeasurementFactCandidate, DirtyBucketAccumulator } from "../projection/runtime.js";
 import { makeCandidate } from "../projection/utils.js";
@@ -298,10 +298,24 @@ export async function reconcileNoveltyCalculationTransaction(client: PoolClient,
   const job={...selection,...claimed.rows[0]};
   // Lock only the current head identities first. Joining immutable revisions
   // before waiting for a head lock can retain an obsolete join snapshot.
-  const selectedHeads=await client.query<{entity_type:string;entity_key:string}>(NOVELTY_RECONCILIATION_HEADS_SQL,
-    [job.cursor_entity_type,job.cursor_entity_key,limit,job.measurement_key]);
+  const sourceKey=job.measurement_key==="ioc.threatfox.first_seen_indicators"?"THREATFOX":"MALWAREBAZAAR";
+  const types=sourceKey==="THREATFOX"?["DOMAIN","HASH","IP","URL"]:["HASH"];
+  const firstType=job.cursor_entity_type===null?0:types.indexOf(job.cursor_entity_type);
+  if(firstType<0) throw new Error("Invalid novelty reconciliation cursor entity type");
+  const selectedHeads:{entity_type:string;entity_key:string}[]=[];
+  // Visit eligible types in PK order. A full batch pauses at the last key;
+  // an exhausted type advances to the next without ever re-scanning its prefix.
+  for(const type of types.slice(firstType)){
+    const remaining=limit-selectedHeads.length;
+    if(remaining===0) break;
+    const after=type===job.cursor_entity_type?job.cursor_entity_key:null;
+    const rows=await client.query<{entity_type:string;entity_key:string}>(
+      after===null?NOVELTY_RECONCILIATION_HEADS_FIRST_SQL:NOVELTY_RECONCILIATION_HEADS_AFTER_SQL,
+      after===null?[type,sourceKey,remaining]:[type,sourceKey,remaining,after]);
+    selectedHeads.push(...rows.rows);
+  }
   const dirtyBuckets = new DirtyBucketAccumulator(false);
-  for (const entity of selectedHeads.rows) {
+  for (const entity of selectedHeads) {
     // Read under the acquired lock using a fresh READ COMMITTED statement.
     const rows=await client.query<NoveltyRow>(`
       SELECT h.current_revision_id AS history_revision_id,h.entity_key,h.entity_type,
@@ -320,12 +334,12 @@ export async function reconcileNoveltyCalculationTransaction(client: PoolClient,
     if (!receipt.rowCount) await applyNoveltyRow(client,row,dirtyBuckets);
   }
   await dirtyBuckets.flush(client);
-  const last=selectedHeads.rows[selectedHeads.rows.length-1];
+  const last=selectedHeads[selectedHeads.length-1];
   await client.query(`UPDATE novelty_calculation_reconciliation SET
     state=CASE WHEN $4 THEN 'COMPLETE' ELSE 'RUNNING' END,
     cursor_entity_type=$2,cursor_entity_key=$3,updated_at=now(),
     completed_at=CASE WHEN $4 THEN now() ELSE NULL END
     WHERE measurement_calculation_id=$1`,
-    [job.measurement_calculation_id,last?.entity_type??job.cursor_entity_type,last?.entity_key??job.cursor_entity_key,selectedHeads.rows.length<limit]);
-  return selectedHeads.rows.length;
+    [job.measurement_calculation_id,last?.entity_type??job.cursor_entity_type,last?.entity_key??job.cursor_entity_key,selectedHeads.length<limit]);
+  return selectedHeads.length;
 }
