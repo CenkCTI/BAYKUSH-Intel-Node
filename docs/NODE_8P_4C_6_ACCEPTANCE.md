@@ -17,12 +17,16 @@ Run `npm run test:node3` with `NODE3_ACCEPTANCE_CONFIRMED=true` only in a freshl
 - Each `NODE8P_NOVELTY_CONCURRENT_FACT` sample times two drains through independent commits. After one warm-up per case, six paired rounds alternate order. Shared UTC dates yield three dirty keys at revision two. Separate UTC dates yield six at revision one. The real aggregation worker must settle each expected key with the correct distinct value and input count, leaving zero dirty rows. Setup, verification, the probe and aggregation are outside the timed interval.
 - Compare medians and paired differences by scope. Different upsert paths and scheduling affect elapsed time, so differences alone cannot quantify time spent waiting for locks.
 
+## Verified subsequent acceptance
+- CI #469 (`e9ad386`): revision parity, committed stale revision and writer rollback lock probes passed; PostgreSQL activity snapshots refreshed between polls.
+- CI #470 (`cde5453`): default-off coalescing wiring and symmetric rollback warmup passed. Four samples per variant on eight committed events: 1 worker OFF/ON 23.580/24.142 ms; 2 workers 19.135/14.098 ms; 4 workers 19.614/10.537 ms. Synthetic only.
+- CI #471 (`a682eb6`): missing active calculation no-starvation and historical reconciliation re-read after concurrent history replacement passed. The cursor query locks identities before reading immutable revision provenance.
+- Separate incremental stage telemetry and failure isolation tests exist in `tests/node8p-incremental-stage.test.ts`; all three Compose variants preserve opt-in novelty and coalescing flags.
+
 ## Open gates
-- Concurrent registry changes during processing, history writer/outbox integration, multi-entity lock ordering and stale joined revision risk.
+- Concurrent registry changes during processing, history writer/outbox integration, multi-entity lock ordering.
 - Coverage terminal insert/reopen behavior and actual role permissions.
-- Separate incremental stage telemetry and failure isolation; current novelty stages share a metric.
-- Historical reconciliation keyset plan and missing-calculation starvation.
-- Compose opt-in wiring and default-off acceptance.
+- Historical reconciliation keyset plan under restored workload.
 - Legacy discovery still executes in dual-path mode: lower incremental cost alone does not establish lower total tick cost.
 
 ## Cutover

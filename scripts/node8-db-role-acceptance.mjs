@@ -106,6 +106,9 @@ try {
   await verifyRoleAttributes();
 
   await transactional("api", async (pool) => {
+    await expectDenied(pool, "SELECT collection_run_id FROM coverage_run_outbox LIMIT 0", "API coverage outbox read");
+    await expectDenied(pool, "SELECT entity_history_revision_id FROM entity_novelty_outbox LIMIT 0", "API novelty outbox read");
+    await expectDenied(pool, "SELECT measurement_calculation_id FROM novelty_calculation_reconciliation LIMIT 0", "API novelty cursor read");
     await expectDenied(pool, "SELECT canonical_record_id FROM canonical_measurement_outbox LIMIT 0", "API outbox read");
     await expectDenied(pool, "SELECT raw_record_id FROM raw_measurement_outbox LIMIT 0", "API RAW outbox read");
     await expectAllowed(pool, "SELECT source_key FROM source_definitions LIMIT 1", "API SELECT");
@@ -119,6 +122,10 @@ try {
   });
 
   await transactional("ingest", async (pool) => {
+    await expectAllowed(pool, "INSERT INTO collection_runs(source_definition_id,trigger,purpose,state,idempotency_key,finished_at) SELECT id,'TEST','LIVE_INCREMENTAL','SUCCEEDED','node8p-role-terminal-'||gen_random_uuid()::text,now() FROM source_definitions LIMIT 1", "ingest terminal capture");
+    await expectDenied(pool, "INSERT INTO coverage_run_outbox(collection_run_id) SELECT id FROM collection_runs WHERE false", "ingest direct coverage enqueue");
+    await expectDenied(pool, "UPDATE coverage_run_outbox SET processed_at=now() WHERE false", "ingest coverage acknowledgement");
+    await expectDenied(pool, "SELECT entity_history_revision_id FROM entity_novelty_outbox LIMIT 0", "ingest novelty outbox read");
     await expectAllowed(pool, "INSERT INTO canonical_measurement_outbox(canonical_record_id) SELECT id FROM canonical_evidence_records WHERE false ON CONFLICT DO NOTHING", "ingest outbox enqueue");
     await expectAllowed(pool, "INSERT INTO raw_measurement_outbox(raw_record_id) SELECT id FROM raw_source_records WHERE false ON CONFLICT DO NOTHING", "ingest RAW outbox enqueue");
     await expectDenied(pool, "UPDATE canonical_measurement_outbox SET processed_at=now() WHERE false", "ingest outbox acknowledgement");
@@ -133,6 +140,17 @@ try {
   });
 
   await transactional("projection", async (pool) => {
+    await expectAllowed(pool, "SELECT collection_run_id FROM coverage_run_outbox WHERE processed_at IS NULL LIMIT 1 FOR UPDATE SKIP LOCKED", "projection coverage outbox claim");
+    await expectAllowed(pool, "UPDATE coverage_run_outbox SET processed_at=now() WHERE false", "projection coverage acknowledgement");
+    await expectDenied(pool, "INSERT INTO coverage_run_outbox(collection_run_id) SELECT id FROM collection_runs WHERE false", "projection direct coverage enqueue");
+    await expectDenied(pool, "DELETE FROM coverage_run_outbox WHERE false", "projection coverage outbox delete");
+    await expectAllowed(pool, "SELECT entity_history_revision_id FROM entity_novelty_outbox WHERE processed_at IS NULL LIMIT 1 FOR UPDATE SKIP LOCKED", "projection novelty claim");
+    await expectAllowed(pool, "INSERT INTO entity_novelty_outbox(entity_history_revision_id) SELECT id FROM entity_history_revisions WHERE false ON CONFLICT DO NOTHING", "projection novelty publish");
+    await expectAllowed(pool, "UPDATE entity_novelty_outbox SET processed_at=now() WHERE false", "projection novelty acknowledge");
+    await expectDenied(pool, "DELETE FROM entity_novelty_outbox WHERE false", "projection novelty outbox delete");
+    await expectAllowed(pool, "SELECT measurement_calculation_id FROM novelty_calculation_reconciliation WHERE state='PENDING' LIMIT 1 FOR UPDATE SKIP LOCKED", "projection novelty cursor claim");
+    await expectAllowed(pool, "UPDATE novelty_calculation_reconciliation SET state=state WHERE false", "projection novelty cursor update");
+    await expectDenied(pool, "DELETE FROM novelty_calculation_reconciliation WHERE false", "projection novelty cursor delete");
     await expectAllowed(pool, "SELECT canonical_record_id FROM canonical_measurement_outbox WHERE processed_at IS NULL LIMIT 1 FOR UPDATE SKIP LOCKED", "projection outbox claim");
     await expectAllowed(pool, "SELECT raw_record_id FROM raw_measurement_outbox WHERE processed_at IS NULL LIMIT 1 FOR UPDATE SKIP LOCKED", "projection RAW outbox claim");
     await expectAllowed(pool, "UPDATE canonical_measurement_outbox SET processed_at=now() WHERE false", "projection outbox acknowledgement");

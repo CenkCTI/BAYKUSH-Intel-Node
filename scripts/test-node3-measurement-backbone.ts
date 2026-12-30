@@ -1,6 +1,8 @@
+import { drainCoverageOutboxTransaction } from "../src/measurement/coverage/incremental.js";
 import { testConcurrentNoveltyFacts } from "./node8p-novelty-concurrency.js";
 import { drainNoveltyOutboxTransaction, reconcileNoveltyCalculationTransaction } from "../src/measurement/entities/novelty.js";
 import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
 import { enqueueCanonicalIdentities } from "../src/measurement/projection/incremental-canonical.js";
 import { enqueueRawIdentities, drainRawOutboxTransaction } from "../src/measurement/projection/incremental-raw.js";
 import { LEGACY_CANONICAL_SELECT, LEGACY_RAW_SELECT, RAW_MEASUREMENT_KEYS } from "../src/measurement/projection/candidate-sql.js";
@@ -54,7 +56,35 @@ async function run(): Promise<void> {
     await activationClient.query("ROLLBACK");
     throw error;
   } finally { activationClient.release(); }
-  await syncMeasurementRegistry();
+  // Actual registry activation must wait for an in-flight novelty transaction
+  // that has pinned the active calculation heads, then reset the old cursor.
+  const pinned=await pool.connect();
+  let activation: Promise<PromiseSettledResult<void>[]> | undefined;
+  try {
+    await pinned.query("BEGIN");
+    await pinned.query("SET LOCAL statement_timeout='10s'");
+    await drainNoveltyOutboxTransaction(pinned,1,true);
+    const pid=(await pinned.query<{pid:number}>("SELECT pg_backend_pid() AS pid")).rows[0]?.pid;
+    assert.ok(pid);
+    activation=Promise.allSettled([syncMeasurementRegistry()]);
+    let blocked=false;
+    const deadline=performance.now()+1500;
+    do {
+      const result=await pool.query(`SELECT 1 FROM pg_stat_activity WHERE $1::int=ANY(pg_blocking_pids(pid))
+        AND query ILIKE '%INSERT INTO measurement_definition_heads%'`,[pid]);
+      if(result.rowCount){blocked=true;break;}
+      await delay(2);
+    } while(performance.now()<deadline);
+    assert.ok(blocked,"registry activation must wait for the consumer's calculation head lock");
+    console.log("NODE8P_NOVELTY_REGISTRY_LOCK "+JSON.stringify({blocked,consumerRollback:true}));
+  } finally {
+    await pinned.query("ROLLBACK").catch(()=>{});
+    pinned.release();
+    if(activation){
+      const [result]=await activation;
+      if(result?.status==="rejected") throw result.reason;
+    }
+  }
   const reactivated=(await registryCursors()).rows.find(row=>row.measurement_calculation_id===original.measurement_calculation_id);
   assert.ok(reactivated);
   assert.equal(reactivated.state,"PENDING");
@@ -150,6 +180,43 @@ async function run(): Promise<void> {
   ];
   try {
     await client.query("BEGIN");
+    // Coverage uses one durable job identity per terminal run, including a
+    // reopened run that becomes terminal again before the initial handoff.
+    await client.query("SAVEPOINT node8p_coverage_handoff");
+    await client.query("UPDATE coverage_run_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE processed_at IS NULL");
+    const insertTerminal=await client.query<{id:string}>(`
+      INSERT INTO collection_runs(source_definition_id,trigger,purpose,state,idempotency_key,finished_at)
+      VALUES ($1,'TEST','LIVE_INCREMENTAL','SUCCEEDED','node8p-coverage-direct-terminal',now()) RETURNING id`,[sourceDefinitionId]);
+    const directId=insertTerminal.rows[0]?.id;
+    assert.ok(directId);
+    const insertQueued=await client.query<{id:string}>(`
+      INSERT INTO collection_runs(source_definition_id,trigger,purpose,state,idempotency_key)
+      VALUES ($1,'TEST','LIVE_INCREMENTAL','QUEUED','node8p-coverage-reopened-terminal') RETURNING id`,[sourceDefinitionId]);
+    const reopenedId=insertQueued.rows[0]?.id;
+    assert.ok(reopenedId);
+    assert.equal((await client.query("SELECT 1 FROM coverage_run_outbox WHERE collection_run_id=$1",[reopenedId])).rowCount,0);
+    await client.query("UPDATE collection_runs SET state='FAILED',finished_at=now() WHERE id=$1",[reopenedId]);
+    await client.query("UPDATE collection_runs SET state='RUNNING',finished_at=NULL WHERE id=$1",[reopenedId]);
+    assert.deepEqual(await drainCoverageOutboxTransaction(client,2),{processed:1,enqueued:1});
+    assert.equal((await client.query("SELECT 1 FROM coverage_run_outbox WHERE collection_run_id=$1 AND processed_at IS NULL",[reopenedId])).rowCount,1);
+    assert.equal((await client.query("SELECT 1 FROM coverage_reconciliation_jobs WHERE collection_run_id=$1",[reopenedId])).rowCount,0);
+    await client.query("UPDATE collection_runs SET state='PARTIAL',finished_at=now() WHERE id=$1",[reopenedId]);
+    await client.query("SAVEPOINT node8p_coverage_consume");
+    assert.deepEqual(await drainCoverageOutboxTransaction(client,2),{processed:1,enqueued:1});
+    await client.query("ROLLBACK TO SAVEPOINT node8p_coverage_consume");
+    assert.equal((await client.query("SELECT 1 FROM coverage_reconciliation_jobs WHERE collection_run_id=$1",[reopenedId])).rowCount,0);
+    assert.deepEqual(await drainCoverageOutboxTransaction(client,2),{processed:1,enqueued:1});
+    assert.deepEqual(await drainCoverageOutboxTransaction(client,2),{processed:0,enqueued:0});
+    assert.equal((await client.query("SELECT 1 FROM coverage_reconciliation_jobs WHERE collection_run_id=ANY($1::uuid[]) AND source_definition_id=$2",[[directId,reopenedId],sourceDefinitionId])).rowCount,2);
+    assert.equal((await client.query("SELECT 1 FROM coverage_run_outbox WHERE collection_run_id=ANY($1::uuid[]) AND processed_at IS NOT NULL",[[directId,reopenedId]])).rowCount,2);
+    // Match the existing legacy identity: do not create a duplicate job on a
+    // later state change. Re-evaluation of completed jobs is a separate policy.
+    await client.query("UPDATE collection_runs SET state='RUNNING',finished_at=NULL WHERE id=$1",[reopenedId]);
+    await client.query("UPDATE collection_runs SET state='SUCCEEDED',finished_at=now() WHERE id=$1",[reopenedId]);
+    assert.deepEqual(await drainCoverageOutboxTransaction(client,2),{processed:0,enqueued:0});
+    await client.query("ROLLBACK TO SAVEPOINT node8p_coverage_handoff");
+    await client.query("RELEASE SAVEPOINT node8p_coverage_handoff");
+    checks.push({check:"coverage-terminal-insert-reopen-before-claim-rollback-identity",accepted:true});
     const inputs = await client.query<{id: string}>(
       "SELECT id FROM canonical_evidence_records WHERE source_definition_id=$1 ORDER BY id LIMIT 250",
       [sourceDefinitionId]);
