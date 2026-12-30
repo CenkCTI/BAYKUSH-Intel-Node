@@ -1,3 +1,4 @@
+import type { PoolClient } from "pg";
 import { pool, withTransaction } from "../../db/pool.js";
 import { applyMeasurementFactCandidate } from "../projection/runtime.js";
 import { makeCandidate } from "../projection/utils.js";
@@ -83,6 +84,15 @@ export async function syncNoveltyFacts(limit = 100): Promise<number> {
   for (const row of rows.rows) {
     if (!row.measurement_key || !row.calculation_id) continue;
 
+    await withTransaction(client => applyNoveltyRow(client, row));
+
+    processed += 1;
+  }
+
+  return processed;
+}
+
+export async function applyNoveltyRow(client: PoolClient, row: NoveltyRow): Promise<void> {
     const candidate = makeCandidate({
       measurementKey: row.measurement_key,
       identity: { entityType: row.entity_type, entityKey: row.entity_key },
@@ -100,7 +110,6 @@ export async function syncNoveltyFacts(limit = 100): Promise<number> {
       fingerprintMaterial: row.input_fingerprint,
     });
 
-    await withTransaction(async (client) => {
       await applyMeasurementFactCandidate({
         client,
         calculationId: row.calculation_id,
@@ -133,10 +142,4 @@ export async function syncNoveltyFacts(limit = 100): Promise<number> {
          ON CONFLICT DO NOTHING`,
         [row.history_revision_id, row.calculation_id],
       );
-    });
-
-    processed += 1;
-  }
-
-  return processed;
 }
