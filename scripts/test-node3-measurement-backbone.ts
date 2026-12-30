@@ -33,6 +33,35 @@ async function run(): Promise<void> {
   await syncMeasurementRegistry();
   assert.deepEqual((await registryCursors()).rows,registryBefore.rows);
   console.log("NODE8P unchanged registry activation preserves reconciliation state");
+  // Switch the head to an isolated alternate calculation, then let the actual registry reactivate its registered version.
+  const original = registryBefore.rows.find(row => row.measurement_calculation_id);
+  assert.ok(original);
+  const activationClient=await pool.connect();
+  try {
+    await activationClient.query("BEGIN");
+    const alternate=await activationClient.query<{id:string}>(`
+      INSERT INTO measurement_calculation_versions(measurement_definition_id,calculation_version,projector_key,aggregation_kind,calculation_metadata,calculation_sha256)
+      SELECT measurement_definition_id,'node8p-reactivation-fixture',projector_key,aggregation_kind,calculation_metadata,calculation_sha256
+      FROM measurement_calculation_versions WHERE id=$1
+      ON CONFLICT (measurement_definition_id,calculation_version) DO UPDATE SET calculation_version=EXCLUDED.calculation_version RETURNING id`,[original.measurement_calculation_id]);
+    const alternateId=alternate.rows[0]?.id;
+    assert.ok(alternateId);
+    await activationClient.query("UPDATE measurement_definition_heads SET active_calculation_id=$2 WHERE active_calculation_id=$1",[original.measurement_calculation_id,alternateId]);
+    await activationClient.query("UPDATE novelty_calculation_reconciliation SET state='RUNNING',cursor_entity_type='DOMAIN',cursor_entity_key='node8p-reactivation.invalid',completed_at=NULL WHERE measurement_calculation_id=$1",[original.measurement_calculation_id]);
+    await activationClient.query("COMMIT");
+  } catch(error) {
+    await activationClient.query("ROLLBACK");
+    throw error;
+  } finally { activationClient.release(); }
+  await syncMeasurementRegistry();
+  const reactivated=(await registryCursors()).rows.find(row=>row.measurement_calculation_id===original.measurement_calculation_id);
+  assert.ok(reactivated);
+  assert.equal(reactivated.state,"PENDING");
+  assert.equal(reactivated.cursor_entity_type,null);
+  assert.equal(reactivated.cursor_entity_key,null);
+  assert.equal(BigInt(reactivated.activation_generation),BigInt(original.activation_generation)+1n);
+  console.log("NODE8P registry reactivation resets cursor and increments generation");
+
 
 
   const source = await pool.query<{ id: string }>(
