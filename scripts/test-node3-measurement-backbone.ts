@@ -41,6 +41,36 @@ async function run(): Promise<void> {
     throw new Error("internal.synthetic.events must be synchronized before acceptance");
   }
 
+  // Two real database sessions contend for the same committed pending event.
+  const owner = await pool.connect();
+  const contender = await pool.connect();
+  try {
+    await owner.query("BEGIN");
+    await contender.query("BEGIN");
+    const locked = await owner.query<{entity_history_revision_id:string}>(`
+      SELECT entity_history_revision_id FROM entity_novelty_outbox
+      WHERE processed_at IS NULL ORDER BY created_at,entity_history_revision_id
+      LIMIT 1 FOR UPDATE SKIP LOCKED`);
+    const id = locked.rows[0]?.entity_history_revision_id;
+    if (id) {
+      const claim = () => contender.query(`
+        SELECT entity_history_revision_id FROM entity_novelty_outbox
+        WHERE entity_history_revision_id=$1 AND processed_at IS NULL
+        FOR UPDATE SKIP LOCKED`, [id]);
+      assert.equal((await claim()).rowCount, 0);
+      await owner.query("ROLLBACK");
+      assert.equal((await claim()).rowCount, 1);
+      console.log("NODE8P novelty concurrent row claim accepted");
+    } else {
+      console.log("NODE8P novelty concurrent claim fixture unavailable; acceptance not exercised");
+    }
+  } finally {
+    await owner.query("ROLLBACK").catch(() => {});
+    await contender.query("ROLLBACK").catch(() => {});
+    owner.release();
+    contender.release();
+  }
+
   const client = await pool.connect();
   const checks: CheckResult[] = [];
   try {
