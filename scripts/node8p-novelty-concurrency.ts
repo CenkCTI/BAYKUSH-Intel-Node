@@ -73,9 +73,9 @@ async function probeLock(observer: PoolClient, owner: PoolClient, waiter: PoolCl
   console.log("NODE8P_NOVELTY_LOCK_PROBE " + JSON.stringify({ scope: "forced-shared-bucket-rollback", ...sample }));
 }
 
-async function commitOne(client: PoolClient) {
+async function commitOne(client: PoolClient, batch: number) {
   try {
-    assert.equal(await drainNoveltyOutboxTransaction(client, 1), 1);
+    assert.equal(await drainNoveltyOutboxTransaction(client, batch), batch);
     // Each worker must be able to release its locks without waiting for its peer.
     await client.query("COMMIT");
   } catch (error) {
@@ -84,7 +84,7 @@ async function commitOne(client: PoolClient) {
   }
 }
 
-async function runPair(times: Date[], probe: boolean, workers = 2) {
+async function runPair(times: Date[], probe: boolean, workers = 2, batch = 1) {
   const guard = await pool.connect();
   const connections: PoolClient[] = [];
   try {
@@ -98,12 +98,12 @@ async function runPair(times: Date[], probe: boolean, workers = 2) {
     await guard.query("SELECT entity_history_revision_id FROM entity_novelty_outbox WHERE processed_at IS NULL FOR UPDATE");
     const ids = await seedPair(a, times);
     if (probe) { assert.ok(b); await probeLock(guard, a, b); }
-    assert.equal(times.length % workers, 0);
+    assert.equal(times.length % (workers * batch), 0);
     const start = performance.now();
     const results = await Promise.allSettled(connections.map(async client => {
-      for (let i=0; i<times.length/workers; i++) {
+      for (let i=0; i<times.length/(workers*batch); i++) {
         await beginWorker(client);
-        await commitOne(client);
+        await commitOne(client, batch);
       }
     }));
     const elapsedMs = performance.now() - start;
@@ -198,6 +198,22 @@ export async function testConcurrentNoveltyFacts() {
         if (round>0) console.log("NODE8P_NOVELTY_WORKER_SCALING "+JSON.stringify({
           workers, batch:1, processed:8, elapsedMs, round,
           scope:shared?"shared-bucket-commit":"disjoint-bucket-commit", ...lifecycle,
+        }));
+      }
+    }
+  }
+  // Compare fewer commits against the same hot-bucket workload. No production
+  // concurrency or batch defaults change until restored-workload acceptance.
+  for (let round=0; round<=4; round++) {
+    for (const workers of round%2===0 ? [1,2,4] : [4,2,1]) {
+      for (const batch of round%2===0 ? [1,2] : [2,1]) {
+        const day = nextDay();
+        const times = Array.from({length:8},()=>day);
+        const elapsedMs = await runPair(times,false,workers,batch);
+        const lifecycle = await aggregatePair(calculation,[day],8);
+        if (round>0) console.log("NODE8P_NOVELTY_CONTENTION_BATCH "+JSON.stringify({
+          workers,batch,processed:8,transactions:8/batch,elapsedMs,round,
+          scope:"shared-bucket-commit",...lifecycle,
         }));
       }
     }
