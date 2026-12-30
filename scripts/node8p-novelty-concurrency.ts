@@ -62,6 +62,7 @@ async function probeLock(observer: PoolClient, owner: PoolClient, waiter: PoolCl
       await delay(2);
     } while (performance.now() < deadline);
     assert.ok(sample, "expected the second worker to wait on the first");
+    await observer.query("SELECT pg_stat_clear_snapshot()");
     const active = await observer.query(`
       SELECT 1 FROM pg_stat_activity WHERE pid=$1 AND wait_event_type='Lock'
         AND query ILIKE '%INSERT INTO measurement_dirty_buckets%'`, [pids[1]]);
@@ -92,6 +93,7 @@ async function probeHistoryWriter(observer: PoolClient, writer: PoolClient, cons
     let blocked=false;
     const deadline=performance.now()+1500;
     do {
+      await observer.query("SELECT pg_stat_clear_snapshot()");
       const result=await observer.query(`SELECT 1 FROM pg_stat_activity WHERE pid=$2::int
         AND $1::int=ANY(pg_blocking_pids($2::int))
         AND query ILIKE '%SELECT current_revision_id FROM entity_history_heads%'`,pids);
@@ -142,6 +144,7 @@ async function testCommittedHistoryReplacement(calculation: string, day: Date) {
     try {
       const deadline=performance.now()+1500;
       do {
+        await guard.query("SELECT pg_stat_clear_snapshot()");
         const result=await guard.query(`SELECT 1 FROM pg_stat_activity WHERE pid=$2::int
           AND $1::int=ANY(pg_blocking_pids($2::int))
           AND query ILIKE '%SELECT current_revision_id FROM entity_history_heads%'`,pids);
