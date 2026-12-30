@@ -1,0 +1,55 @@
+import { withTransaction } from "../../db/pool.js";
+import { observeCommittedQueueTransition } from "../../runtime/worker-telemetry.js";
+import { RAW_MEASUREMENT_KEYS, type ProjectionInsertExecutor } from "./candidate-sql.js";
+
+// Staged primitive; caller must use an authorized transaction. Legacy discovery
+// remains the reconciliation path for historical inputs and calculation changes.
+export const MAX_RAW_ENQUEUE_IDS = 250;
+export const INCREMENTAL_RAW_INSERT = `INSERT INTO measurement_projection_jobs(
+  measurement_calculation_id,target_kind,raw_record_id,source_definition_id,projector_key,state
+)
+SELECT heads.active_calculation_id,'RAW_RECORD',raw.id,
+  raw.source_definition_id,calculation.projector_key,'QUEUED'
+FROM raw_evidence_records raw
+JOIN source_definitions source ON source.id=raw.source_definition_id
+CROSS JOIN measurement_definition_heads heads
+JOIN measurement_definitions definition ON definition.id=heads.active_definition_id
+JOIN measurement_calculation_versions calculation ON calculation.id=heads.active_calculation_id
+WHERE raw.id=ANY($1::uuid[])
+  AND source.enabled=true
+  AND definition.source_scope ? source.source_key
+  AND definition.measurement_key=ANY($2::text[])
+ON CONFLICT DO NOTHING`;
+
+export async function enqueueRawIdentities(query: ProjectionInsertExecutor, ids: readonly string[]): Promise<number> {
+  if (ids.length > MAX_RAW_ENQUEUE_IDS) throw new Error("Raw enqueue batch exceeds bound");
+  if (ids.some(id => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(id))) {
+    throw new Error("Invalid raw identity");
+  }
+  if (ids.length === 0) return 0;
+  const result = await query(INCREMENTAL_RAW_INSERT, [[...new Set(ids.map(id => id.toLowerCase()))], [...RAW_MEASUREMENT_KEYS]]);
+  return result.rowCount ?? 0;
+}
+
+export async function drainRawOutbox(limit = MAX_RAW_ENQUEUE_IDS): Promise<number> {
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_RAW_ENQUEUE_IDS) {
+    throw new Error("Invalid raw outbox limit");
+  }
+  const result = await withTransaction(async (client) => {
+    const pending = await client.query<{ raw_record_id: string }>(
+      `SELECT raw_record_id FROM raw_measurement_outbox
+       WHERE processed_at IS NULL
+       ORDER BY created_at, raw_record_id
+       LIMIT $1 FOR UPDATE SKIP LOCKED`, [limit]);
+    const ids = pending.rows.map(row => row.raw_record_id);
+    if (!ids.length) return { processed: 0, enqueued: 0 };
+    const enqueued = await enqueueRawIdentities((sql, values) => client.query(sql, values), ids);
+    const acknowledged = await client.query(
+      `UPDATE raw_measurement_outbox SET processed_at=GREATEST(clock_timestamp(),created_at)
+       WHERE raw_record_id=ANY($1::uuid[]) AND processed_at IS NULL`, [ids]);
+    if (acknowledged.rowCount !== ids.length) throw new Error("Raw outbox acknowledgement mismatch");
+    return { processed: ids.length, enqueued };
+  });
+  observeCommittedQueueTransition("committedEnqueued", result.enqueued);
+  return result.processed;
+}
