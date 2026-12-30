@@ -76,6 +76,33 @@ async function main(): Promise<void> {
   const rawIds = rawEvents.rows.map(row => row.raw_record_id);
   const rawReplay = await pool.query("INSERT INTO raw_measurement_outbox(raw_record_id) SELECT unnest($1::uuid[]) ON CONFLICT DO NOTHING",[rawIds]);
   assert.equal(rawReplay.rowCount,0);
+  const rawA = await pool.connect();
+  const rawB = await pool.connect();
+  try {
+    await rawA.query("BEGIN");
+    await rawB.query("BEGIN");
+    const claimRaw = `SELECT raw_record_id FROM raw_measurement_outbox
+      WHERE raw_record_id=ANY($1::uuid[]) AND processed_at IS NULL
+      ORDER BY created_at,raw_record_id LIMIT 10 FOR UPDATE SKIP LOCKED`;
+    const first = await rawA.query<{raw_record_id:string}>(claimRaw,[rawIds]);
+    const second = await rawB.query<{raw_record_id:string}>(claimRaw,[rawIds]);
+    assert.equal(first.rowCount,10);
+    assert.equal(second.rowCount,10);
+    assert.ok(second.rows.every(row=>!first.rows.some(other=>other.raw_record_id===row.raw_record_id)));
+    const ack = await rawA.query("UPDATE raw_measurement_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE raw_record_id=ANY($1::uuid[])",[first.rows.map(row=>row.raw_record_id)]);
+    assert.equal(ack.rowCount,10);
+    await assert.rejects(rawA.query("SELECT 1/0"));
+    await rawA.query("ROLLBACK");
+    await rawB.query("ROLLBACK");
+    const pending = await rawA.query("SELECT raw_record_id FROM raw_measurement_outbox WHERE raw_record_id=ANY($1::uuid[]) AND processed_at IS NULL",[rawIds]);
+    assert.equal(pending.rowCount,25,"failed transaction must preserve pending raw events");
+  } finally {
+    await rawA.query("ROLLBACK").catch(()=>undefined);
+    await rawB.query("ROLLBACK").catch(()=>undefined);
+    rawA.release();
+    rawB.release();
+  }
+
   for (let index = 0; index < 25; index += 1) {
     assert.equal(await normalizerTick(`node2a-normalizer-${index}`), true);
   }
