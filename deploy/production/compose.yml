@@ -225,6 +225,7 @@ services:
       <<: *node-env
       DATABASE_URL_FILE: /run/secrets/baykush/db_projection_url
       NODE_INSTANCE_ID: measurement-1
+      NODE8P_NOVELTY_INCREMENTAL_ENABLED: ${NODE8P_NOVELTY_INCREMENTAL_ENABLED:-false}
     volumes:
       - ${BAYKUSH_SECRET_DIR}/db_projection_url:/run/secrets/baykush/db_projection_url:ro
     depends_on:
