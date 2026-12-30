@@ -227,15 +227,22 @@ export async function drainNoveltyOutboxTransaction(client: PoolClient, limit: n
 /** Staged reconciliation; activation requires concurrency and parity acceptance. */
 export async function reconcileNoveltyCalculationTransaction(client: PoolClient, limit: number): Promise<number> {
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error("Invalid novelty reconciliation limit");
-  const claimed = await client.query<{measurement_calculation_id:string;cursor_entity_type:string|null;cursor_entity_key:string|null;measurement_key:NoveltyRow["measurement_key"]}>(`
-    SELECT r.measurement_calculation_id,r.cursor_entity_type,r.cursor_entity_key,d.measurement_key
+  // Match registry ordering: calculation head before reconciliation row.
+  const selected = await client.query<{measurement_calculation_id:string;measurement_key:NoveltyRow["measurement_key"]}>(`
+    SELECT r.measurement_calculation_id,d.measurement_key
     FROM novelty_calculation_reconciliation r
     JOIN measurement_definition_heads d ON d.active_calculation_id=r.measurement_calculation_id
     WHERE r.state IN ('PENDING','RUNNING')
       AND d.measurement_key IN ('ioc.threatfox.first_seen_indicators','malware.malwarebazaar.first_seen_hashes')
-    ORDER BY r.updated_at,r.measurement_calculation_id LIMIT 1 FOR UPDATE OF r SKIP LOCKED`);
-  const job=claimed.rows[0];
-  if (!job) return 0;
+    ORDER BY r.updated_at,r.measurement_calculation_id LIMIT 1 FOR SHARE OF d SKIP LOCKED`);
+  const selection=selected.rows[0];
+  if (!selection) return 0;
+  const claimed=await client.query<{cursor_entity_type:string|null;cursor_entity_key:string|null}>(`
+    SELECT cursor_entity_type,cursor_entity_key FROM novelty_calculation_reconciliation
+    WHERE measurement_calculation_id=$1 AND state IN ('PENDING','RUNNING')
+    FOR UPDATE SKIP LOCKED`,[selection.measurement_calculation_id]);
+  if (!claimed.rows[0]) return 0;
+  const job={...selection,...claimed.rows[0]};
   const rows=await client.query<NoveltyRow>(`
     SELECT h.current_revision_id AS history_revision_id,h.entity_key,h.entity_type,
       h.first_seen_time,h.first_seen_date::text,h.first_source_definition_id,
@@ -248,8 +255,6 @@ export async function reconcileNoveltyCalculationTransaction(client: PoolClient,
       OR ($4='malware.malwarebazaar.first_seen_hashes' AND s.source_key='MALWAREBAZAAR' AND h.entity_type='HASH' AND h.entity_key LIKE 'sha256:%'))
     ORDER BY h.entity_type::text,h.entity_key LIMIT $3 FOR UPDATE OF h`,
     [job.cursor_entity_type,job.cursor_entity_key,limit,job.measurement_key,job.measurement_calculation_id]);
-  const active=await client.query(`SELECT 1 FROM measurement_definition_heads WHERE measurement_key=$1 AND active_calculation_id=$2 FOR SHARE`,[job.measurement_key,job.measurement_calculation_id]);
-  if (!active.rowCount) return 0;
   for (const row of rows.rows) {
     const receipt=await client.query(`SELECT 1 FROM entity_history_measurement_receipts WHERE entity_history_revision_id=$1 AND measurement_calculation_id=$2`,[row.history_revision_id,row.calculation_id]);
     if (!receipt.rowCount) await applyNoveltyRow(client,row);
