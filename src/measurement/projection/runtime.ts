@@ -299,39 +299,62 @@ async function loadRawInput(job: ClaimedProjectionJob): Promise<RawProjectionInp
   };
 }
 
+type DirtyBucket = { calculationId: string; granularity: string; start: string; end: string; reasons: string[] };
+
+/** Transaction-local candidate. Flush once before commit; never reuse across transactions. */
+export class DirtyBucketAccumulator {
+  private readonly buckets = new Map<string, DirtyBucket>();
+
+  add(bucket: DirtyBucket): void {
+    const key = JSON.stringify([bucket.calculationId,bucket.granularity,bucket.start]);
+    const existing = this.buckets.get(key);
+    if (existing) existing.reasons.push(...bucket.reasons);
+    else this.buckets.set(key,bucket);
+  }
+
+  async flush(client: PoolClient): Promise<void> {
+    for (const key of [...this.buckets.keys()].sort()) {
+      const bucket = this.buckets.get(key);
+      if (!bucket) throw new Error("Missing accumulated dirty bucket");
+      await writeDirtyBucket(client,bucket);
+    }
+    this.buckets.clear();
+  }
+}
+
+async function writeDirtyBucket(client: PoolClient, bucket: DirtyBucket): Promise<void> {
+  await client.query(
+    `INSERT INTO measurement_dirty_buckets(
+       measurement_calculation_id,granularity,bucket_start,bucket_end,
+       scope_key,dirty_revision,dirty_reasons
+     )
+     VALUES ($1,$2,$3,$4,'GLOBAL',$5,$6::jsonb)
+     ON CONFLICT (measurement_calculation_id,granularity,bucket_start,scope_key)
+     DO UPDATE SET
+       bucket_end=EXCLUDED.bucket_end,
+       dirty_revision=measurement_dirty_buckets.dirty_revision+EXCLUDED.dirty_revision,
+       dirty_reasons=measurement_dirty_buckets.dirty_reasons||EXCLUDED.dirty_reasons,
+       lease_owner=NULL,lease_expires_at=NULL,updated_at=now()`,
+    [bucket.calculationId,bucket.granularity,bucket.start,bucket.end,bucket.reasons.length,JSON.stringify(bucket.reasons)],
+  );
+}
+
 async function markDirty(
   client: PoolClient,
   calculationId: string,
   candidate: Pick<CandidateFact, "measurementKey" | "eventTime" | "eventDate">,
   reason: string,
+  accumulator?: DirtyBucketAccumulator,
 ): Promise<void> {
   const registration = getMeasurementRegistration(candidate.measurementKey);
   if (!registration) throw new Error(`Unknown measurement ${candidate.measurementKey}`);
-
   for (const granularity of registration.definition.supportedGranularities) {
     if (candidate.eventDate && granularity !== "DAY") continue;
-    if (!candidate.eventDate && !candidate.eventTime) {
-      throw new Error("Measurement fact candidate has no event time or date");
-    }
-
-    const bucket = candidate.eventDate
-      ? bucketForDate(candidate.eventDate)
-      : bucketForInstant(candidate.eventTime as string, granularity);
-
-    await client.query(
-      `INSERT INTO measurement_dirty_buckets(
-         measurement_calculation_id,granularity,bucket_start,bucket_end,
-         scope_key,dirty_revision,dirty_reasons
-       )
-       VALUES ($1,$2,$3,$4,'GLOBAL',1,jsonb_build_array($5::text))
-       ON CONFLICT (measurement_calculation_id,granularity,bucket_start,scope_key)
-       DO UPDATE SET
-         bucket_end=EXCLUDED.bucket_end,
-         dirty_revision=measurement_dirty_buckets.dirty_revision+1,
-         dirty_reasons=measurement_dirty_buckets.dirty_reasons||EXCLUDED.dirty_reasons,
-         lease_owner=NULL,lease_expires_at=NULL,updated_at=now()`,
-      [calculationId, granularity, bucket.start, bucket.end, reason],
-    );
+    if (!candidate.eventDate && !candidate.eventTime) throw new Error("Measurement fact candidate has no event time or date");
+    const bucket = candidate.eventDate ? bucketForDate(candidate.eventDate) : bucketForInstant(candidate.eventTime as string,granularity);
+    const dirty = {calculationId,granularity,start:bucket.start,end:bucket.end,reasons:[reason]};
+    if (accumulator) accumulator.add(dirty);
+    else await writeDirtyBucket(client,dirty);
   }
 }
 
@@ -344,6 +367,7 @@ export async function applyMeasurementFactCandidate(input: {
   rawRecordId?: string | null;
   previousRawRecordId?: string | null;
   reason?: string;
+  dirtyBuckets?: DirtyBucketAccumulator;
 }): Promise<boolean> {
   const current = await input.client.query<FactHeadRow>(
     `SELECT head.current_fact_id,fact.revision_number,fact.input_fingerprint,
@@ -368,6 +392,7 @@ export async function applyMeasurementFactCandidate(input: {
         eventDate: prior.event_date,
       },
       "FACT_REVISED",
+      input.dirtyBuckets,
     );
   }
 
@@ -466,6 +491,7 @@ export async function applyMeasurementFactCandidate(input: {
     input.calculationId,
     input.candidate,
     input.reason ?? (prior ? "FACT_REVISED" : "NEW_FACT"),
+    input.dirtyBuckets,
   );
   return true;
 }
