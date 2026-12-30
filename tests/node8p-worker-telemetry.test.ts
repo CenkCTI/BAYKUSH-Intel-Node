@@ -2,8 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "vitest";
 import { WorkerTelemetry, WORKER_STAGES, classifyWorkerError, observeHandledWorkerError } from "../src/runtime/worker-telemetry.js";
 
-test("registers exactly the nine measurement and four discovery stages", () => {
-  assert.equal(WORKER_STAGES.MEASUREMENT.length, 9);
+test("registers exactly the fourteen measurement and four discovery stages", () => {
+  assert.deepEqual([...WORKER_STAGES.MEASUREMENT], [
+    "canonicalOutbox", "rawOutbox", "coverageOutbox", "noveltyOutbox", "noveltyReconciliation",
+    "discoverCoverageJobs", "discoverProjectionJobs", "discoverCoverageBuckets",
+    "reconcileCoverage", "projection", "novelty", "routing", "coverageAggregation", "aggregation",
+  ]);
   assert.equal(WORKER_STAGES.DISCOVERY_WORKER.length, 4);
   for (const component of ["MEASUREMENT", "DISCOVERY_WORKER"] as const) {
     const snapshot = new WorkerTelemetry(component).snapshot();
