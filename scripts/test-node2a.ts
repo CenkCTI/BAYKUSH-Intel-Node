@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { pool } from "../src/db/pool.js";
 import { normalizerTick } from "../src/runtime/normalization.js";
-import { enqueueDueRuns, setSourceEnabled } from "../src/runtime/repository.js";
+import { claimNextRun, claimNextWorkUnit, ensureWorkUnit, persistWorkSuccess, enqueueDueRuns, setSourceEnabled } from "../src/runtime/repository.js";
 import { syncSourceDefinitions } from "../src/runtime/source-sync.js";
+import { prepareRawRecord } from "../src/runtime/raw-record.js";
 import { workerTick } from "../src/runtime/worker.js";
 import { adapterRegistry } from "../src/sources/registry.js";
 
@@ -57,7 +58,37 @@ async function main(): Promise<void> {
   assert.equal(bootstrap.trigger, "BOOTSTRAP");
   assert.equal(bootstrap.purpose, "INITIAL_BOOTSTRAP");
 
-  for (let index = 0; index < 3; index += 1) {
+  // Exercise the real producer transaction before the ordinary bootstrap.
+  const workerId = "node8p-checkpoint-rollback";
+  const run = await claimNextRun(workerId,60);
+  assert.ok(run);
+  assert.equal(run.id,bootstrap.id);
+  const adapter = adapterRegistry.get(sourceKey);
+  assert.ok(adapter);
+  const descriptor = adapter.workDescriptorSchema.parse(await adapter.plan({checkpoint:null}));
+  await ensureWorkUnit(run.id,descriptor);
+  const work = await claimNextWorkUnit(run.id,workerId,60);
+  assert.ok(work);
+  const fetched = await adapter.fetch({work:descriptor,signal:new AbortController().signal});
+  const records = fetched.records.map(record => {
+    const times = adapter.extractTimes(record);
+    return prepareRawRecord({sourceRecordId:adapter.identifyRawRecord(record),payload:adapter.rawPayload(record),
+      publishedAt:times.publishedAt,effectiveAt:times.effectiveAt,upstreamUpdatedAt:times.upstreamUpdatedAt,
+      sourceUrl:adapter.sourceReference(record),sourceSchemaVersion:adapter.sourceSchemaVersion(record)}, 1024*1024);
+  });
+  assert.ok(records.length>0);
+  // A checkpoint serialization error occurs after RAW and outbox insertion.
+  const invalidCheckpoint = { get invalid(): never { throw new Error("node8p checkpoint fault"); } };
+  await assert.rejects(persistWorkSuccess({run,work,workerId,adapter,records,nextCheckpoint:invalidCheckpoint,nextWork:fetched.nextWork,complete:fetched.complete}),/node8p checkpoint fault/);
+  for (const sql of [
+    "SELECT id FROM raw_source_records WHERE source_definition_id=$1",
+    "SELECT o.raw_record_id FROM raw_measurement_outbox o JOIN raw_source_records r ON r.id=o.raw_record_id WHERE r.source_definition_id=$1",
+    "SELECT id FROM normalization_jobs WHERE source_definition_id=$1",
+    "SELECT source_definition_id FROM source_checkpoints WHERE source_definition_id=$1",
+  ]) assert.equal((await pool.query(sql,[sourceDefinitionId])).rowCount,0,"producer rollback must preserve initial state");
+  await persistWorkSuccess({run,work,workerId,adapter,records,nextCheckpoint:fetched.nextCheckpoint,nextWork:fetched.nextWork,complete:fetched.complete});
+  assert.equal((await pool.query("SELECT revision FROM source_checkpoints WHERE source_definition_id=$1",[sourceDefinitionId])).rowCount,1);
+  for (let index = 1; index < 3; index += 1) {
     assert.equal(await workerTick(`node2a-collector-${index}`), true);
   }
   const completedBootstrap = await latestRun(sourceDefinitionId);
