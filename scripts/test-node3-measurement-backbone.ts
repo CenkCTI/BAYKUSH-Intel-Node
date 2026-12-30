@@ -63,6 +63,22 @@ async function run(): Promise<void> {
     assert.ok(expected.rows.every(row => actualKeys.has(key(row))), "legacy job identity parity");
     assert.equal(await enqueueCanonicalIdentities((sql, values) => client.query(sql, values), ids), 0);
     checks.push({check:"incremental-canonical-legacy-parity-and-replay",accepted:true});
+    await client.query("SAVEPOINT node8p_calculation_version");
+    const next = await client.query<{id:string}>(
+      `INSERT INTO measurement_calculation_versions(measurement_definition_id,calculation_version,projector_key,aggregation_kind,calculation_metadata,calculation_sha256)
+       SELECT measurement_definition_id,'node8p-acceptance-v2',projector_key,aggregation_kind,calculation_metadata,repeat('a',64)
+       FROM measurement_calculation_versions WHERE id=$1 RETURNING id`, [calculationId]);
+    const nextId = next.rows[0]?.id;
+    assert.ok(nextId);
+    await client.query("UPDATE measurement_definition_heads SET active_calculation_id=$1 WHERE measurement_key='internal.synthetic.events'", [nextId]);
+    const versionCandidates = await client.query(`SELECT * FROM (${scopedLegacy}) AS candidates(calculation_id,target_kind,canonical_id,source_id,projector_key,state)`, [5000,ids]);
+    assert.ok(versionCandidates.rows.some(row => row.calculation_id === nextId), "new calculation must rediscover historical identities");
+    assert.equal(await enqueueCanonicalIdentities((sql, values) => client.query(sql, values), ids), versionCandidates.rowCount);
+    assert.equal(await enqueueCanonicalIdentities((sql, values) => client.query(sql, values), ids), 0);
+    await client.query("ROLLBACK TO SAVEPOINT node8p_calculation_version");
+    await client.query("RELEASE SAVEPOINT node8p_calculation_version");
+    checks.push({check:"incremental-canonical-calculation-version-replay",accepted:true});
+
 
 
     const first = makeCandidate({
