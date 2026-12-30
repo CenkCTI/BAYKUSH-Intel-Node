@@ -93,8 +93,14 @@ export async function queuePendingActivityProjectionJobs(limit = 500): Promise<n
     [limit],
   );
 
+  const queued = await withTransaction(client => enqueueActivityRows(client,result.rows));
+  observeCommittedQueueTransition("committedEnqueued",queued);
+  return queued;
+}
+
+async function enqueueActivityRows(client: PoolClient, rows: PendingObservationRow[]): Promise<number> {
   let queued = 0;
-  for (const row of result.rows) {
+  for (const row of rows) {
     const windows = activityWindowsForObservation({
       observedTime: row.observed_time?.toISOString() ?? null,
       observedDate: row.observed_date,
@@ -110,7 +116,7 @@ export async function queuePendingActivityProjectionJobs(limit = 500): Promise<n
         entityKey: row.entity_key,
         scope,
       });
-      const inserted = await pool.query(
+      const inserted = await client.query(
         `INSERT INTO node7_projection_jobs(
            projection_kind,subject_type,subject_key,resolution,window_start,window_end,
            policy_revision_id,trigger_observation_revision_id,idempotency_key
@@ -128,10 +134,28 @@ export async function queuePendingActivityProjectionJobs(limit = 500): Promise<n
         ],
       );
       queued += inserted.rowCount ?? 0;
-      observeCommittedQueueTransition("committedEnqueued", inserted.rowCount ?? 0);
+
     }
   }
   return queued;
+}
+
+
+export async function drainActivityOutboxTransaction(client: PoolClient, limit: number): Promise<{processed:number;queued:number}> {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 250) throw new Error("Invalid activity outbox limit");
+  const policy = await client.query<{current_revision_id:string}>("SELECT current_revision_id FROM node7_derivation_policy_heads WHERE policy_key='CONVERGENCE' FOR SHARE");
+  const policyId = policy.rows[0]?.current_revision_id;
+  if (!policyId) return {processed:0,queued:0};
+  const events = await client.query<PendingObservationRow>(`SELECT revision.id AS revision_id, revision.entity_type, revision.entity_key,
+    revision.observed_time, revision.observed_date::text, revision.time_precision, $2::uuid AS policy_revision_id
+    FROM entity_activity_outbox event JOIN entity_observation_revisions revision ON revision.id=event.entity_observation_revision_id
+    JOIN node7_entity_capabilities capability ON capability.entity_type=revision.entity_type AND capability.convergence_enabled=true
+    WHERE event.processed_at IS NULL ORDER BY event.created_at,event.entity_observation_revision_id
+    LIMIT $1 FOR UPDATE OF event SKIP LOCKED`,[limit,policyId]);
+  const queued=await enqueueActivityRows(client,events.rows);
+  const ack=await client.query("UPDATE entity_activity_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE entity_observation_revision_id=ANY($1::uuid[]) AND processed_at IS NULL",[events.rows.map(row=>row.revision_id)]);
+  if(ack.rowCount!==events.rows.length) throw new Error("Activity outbox acknowledgement mismatch");
+  return {processed:events.rows.length,queued};
 }
 
 interface ActivityJobRow {
