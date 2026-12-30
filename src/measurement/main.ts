@@ -1,12 +1,12 @@
 import { config } from "../config.js";
-import { pool } from "../db/pool.js";
+import { pool, withTransaction } from "../db/pool.js";
 import { startHeartbeatLoop } from "../runtime/heartbeat.js";
 import { WorkerTelemetry } from "../runtime/worker-telemetry.js";
 import { aggregationTick } from "./aggregation/engine.js";
 import { measurementConfig } from "./config.js";
 import { coverageAggregationTick, discoverCoverageBuckets, discoverCoverageJobs, reconcileCoverageJobTick } from "./coverage/runtime.js";
 import { drainCoverageOutbox, MAX_COVERAGE_OUTBOX_BATCH } from "./coverage/incremental.js";
-import { syncNoveltyFacts } from "./entities/novelty.js";
+import { syncNoveltyFacts, drainNoveltyOutboxTransaction, reconcileNoveltyCalculationTransaction } from "./entities/novelty.js";
 import { drainCanonicalOutbox, MAX_CANONICAL_ENQUEUE_IDS } from "./projection/incremental-canonical.js";
 import { drainRawOutbox, MAX_RAW_ENQUEUE_IDS } from "./projection/incremental-raw.js";
 import { discoverProjectionJobs, projectionTick } from "./projection/runtime.js";
@@ -47,12 +47,23 @@ async function measurementLoop(): Promise<void> {
       const discoveredCoverageBuckets = await telemetry.measure("discoverCoverageBuckets", () => discoverCoverageBuckets(new Date(), measurementConfig.discoveryBatch));
       const reconciledRuns = await telemetry.measure("reconcileCoverage", () => drainTicks(measurementConfig.coverageBatch, () => reconcileCoverageJobTick(config.instanceId)));
       const projected = await telemetry.measure("projection", () => drainTicks(measurementConfig.projectionBatch, () => projectionTick(config.instanceId)));
+      // Explicit opt-in; legacy discovery remains authoritative during acceptance.
+      let incrementalNovelty = 0;
+      if (process.env.NODE8P_NOVELTY_INCREMENTAL_ENABLED === "true") {
+        const batch = Math.min(measurementConfig.noveltyBatch, 100);
+        try {
+          incrementalNovelty += await telemetry.measure("novelty", () => withTransaction(client => drainNoveltyOutboxTransaction(client, batch)));
+          incrementalNovelty += await telemetry.measure("novelty", () => withTransaction(client => reconcileNoveltyCalculationTransaction(client, batch)));
+        } catch (error) {
+          console.error("incremental novelty stage failed; retaining legacy path", error);
+        }
+      }
       const novelty = await telemetry.measure("novelty", () => syncNoveltyFacts(measurementConfig.noveltyBatch));
       const routing = await telemetry.measure("routing", () => drainTicks(measurementConfig.aggregationBatch, () => routingMeasurementTick()));
       const coverageBuckets = await telemetry.measure("coverageAggregation", () => drainTicks(measurementConfig.coverageBatch, () => coverageAggregationTick(config.instanceId)));
       const aggregates = await telemetry.measure("aggregation", () => drainTicks(measurementConfig.aggregationBatch, () => aggregationTick(config.instanceId)));
       const didWork = drainedCanonical + drainedRaw + drainedCoverage + discoveredCoverageJobs + discoveredProjectionJobs + discoveredCoverageBuckets
-        + reconciledRuns + projected + novelty + routing + coverageBuckets + aggregates;
+        + reconciledRuns + projected + novelty + incrementalNovelty + routing + coverageBuckets + aggregates;
       if (didWork === 0) await sleep(measurementConfig.tickMs);
     } catch (error) {
       console.error("measurement tick failed", error);
