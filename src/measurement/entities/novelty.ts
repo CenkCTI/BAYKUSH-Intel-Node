@@ -1,4 +1,5 @@
 import type { PoolClient } from "pg";
+import { NOVELTY_RECONCILIATION_HEADS_SQL } from "./novelty-sql.js";
 import { pool, withTransaction } from "../../db/pool.js";
 import { applyMeasurementFactCandidate, DirtyBucketAccumulator } from "../projection/runtime.js";
 import { makeCandidate } from "../projection/utils.js";
@@ -297,13 +298,7 @@ export async function reconcileNoveltyCalculationTransaction(client: PoolClient,
   const job={...selection,...claimed.rows[0]};
   // Lock only the current head identities first. Joining immutable revisions
   // before waiting for a head lock can retain an obsolete join snapshot.
-  const selectedHeads=await client.query<{entity_type:string;entity_key:string}>(`
-    SELECT h.entity_type,h.entity_key
-    FROM entity_history_heads h JOIN source_definitions s ON s.id=h.first_source_definition_id
-    WHERE ($1::text IS NULL OR (h.entity_type,h.entity_key)>($1::text,$2::text))
-      AND (($4='ioc.threatfox.first_seen_indicators' AND s.source_key='THREATFOX' AND h.entity_type IN ('IP','DOMAIN','URL','HASH'))
-      OR ($4='malware.malwarebazaar.first_seen_hashes' AND s.source_key='MALWAREBAZAAR' AND h.entity_type='HASH' AND h.entity_key LIKE 'sha256:%'))
-    ORDER BY h.entity_type,h.entity_key LIMIT $3 FOR UPDATE OF h`,
+  const selectedHeads=await client.query<{entity_type:string;entity_key:string}>(NOVELTY_RECONCILIATION_HEADS_SQL,
     [job.cursor_entity_type,job.cursor_entity_key,limit,job.measurement_key]);
   const dirtyBuckets = new DirtyBucketAccumulator(false);
   for (const entity of selectedHeads.rows) {

@@ -25,11 +25,12 @@ Run `npm run test:node3` with `NODE3_ACCEPTANCE_CONFIRMED=true` only in a freshl
 
 - CI #472 (`dadab8e`): actual registry activation waited for a pinned consumer calculation head; terminal insert/reopen before claim, rollback and identity tests passed; actual API/ingest/projection role acceptance passed. Reopening an already acknowledged run retains the existing legacy job identity.
 
+- CI #473 (`82a869d`): real writer with reversed entity order waited on the first head while the second remained unlocked; rollback preserved both old outbox events and subsequent receipts. All producer, consumer and reconciliation dirty writes are deferred to a common sorted flush. Non-coalesced mode still writes each reason separately; direct, ordered and coalesced snapshots match.
+
 ## Open gates
-- History writer/outbox integration and multi-entity lock ordering.
 - Coverage re-evaluation after an already completed run is reopened is not implemented by either legacy or incremental job identity; separate policy decision before cutover.
-- Historical reconciliation keyset plan under restored workload.
-- Legacy discovery still executes in dual-path mode: lower incremental cost alone does not establish lower total tick cost.
+- Historical reconciliation keyset plan under restored workload. `NODE8P_NOVELTY_KEYSET` measures the real selection SQL against a synthetic 101,000-row indexed fixture; records five samples per cursor, exact selected keys, buffer and plan node counters. Not a restored workload result.
+- Legacy discovery still executes in dual-path mode: lower incremental cost alone does not establish lower total tick cost. NODE-8P.4D owns backlog drain and old/new candidate parity before cutover. Stop at this boundary.
 
 ## Cutover
 Keep all legacy paths until exact parity and bounded recovery are demonstrated. No production migration, deployment, deletion or legacy removal authorized here. Record restored workload results and explicit operator approval before any cutover. Rollback must preserve outbox events, immutable history, receipts and checkpoints.

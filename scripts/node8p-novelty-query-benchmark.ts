@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { Client } from "pg";
+import { NOVELTY_RECONCILIATION_HEADS_SQL } from "../src/measurement/entities/novelty-sql.js";
 const url=new URL(process.env.DATABASE_URL??"");
 assert.equal(process.env.NODE8P_SQL_FIXTURE_CONFIRMED,"true");
 assert.ok(["localhost","127.0.0.1","[::1]"].includes(url.hostname));
@@ -42,4 +43,41 @@ try {
    }
    console.log("NODE8P_NOVELTY_SELECTION "+JSON.stringify({history:100000,pending,samples}));
  }
+ // The same keyset statement used by the real reconciliation worker, using
+ // an isolated synthetic table with the same primary-key column ordering.
+ await db.query(`CREATE TEMP TABLE novelty_keyset_sources(id int PRIMARY KEY,source_key text NOT NULL);
+ INSERT INTO novelty_keyset_sources VALUES (1,'THREATFOX'),(2,'TEST_SYNTHETIC'),(3,'MALWAREBAZAAR');
+ CREATE TEMP TABLE novelty_keyset_heads(entity_type text NOT NULL,entity_key text NOT NULL,first_source_definition_id int NOT NULL,
+    PRIMARY KEY(entity_type,entity_key));
+ INSERT INTO novelty_keyset_heads
+ SELECT 'DOMAIN','node8p-key-'||lpad(g::text,6,'0')||'.invalid',CASE WHEN g%2=0 THEN 1 ELSE 2 END
+ FROM generate_series(1,100000) g;
+ INSERT INTO novelty_keyset_heads
+ SELECT 'HASH','sha256:'||lpad(g::text,64,'0'),3 FROM generate_series(1,1000) g;
+ ANALYZE pg_temp.novelty_keyset_heads; ANALYZE pg_temp.novelty_keyset_sources`);
+ const keyset=NOVELTY_RECONCILIATION_HEADS_SQL
+   .replaceAll("entity_history_heads","pg_temp.novelty_keyset_heads")
+   .replaceAll("source_definitions","pg_temp.novelty_keyset_sources");
+ type Plan = { "Node Type":string; "Index Name"?:string; "Actual Rows":number; "Actual Loops":number; Plans?:Plan[] };
+ const flatten=(plan:Plan):Plan[]=>[plan,...(plan.Plans??[]).flatMap(flatten)];
+ for(const cursor of [0,90000,99800,100000]){
+   const key=cursor===0?null:"node8p-key-"+String(cursor).padStart(6,"0")+".invalid";
+   const params=[key===null?null:"DOMAIN",key,100,"ioc.threatfox.first_seen_indicators"];
+   const result=await db.query<{entity_type:string;entity_key:string}>(keyset,params);
+   const expected=Array.from({length:Math.min(100,(100000-cursor)/2)},(_,i)=>({
+     entity_type:"DOMAIN",entity_key:"node8p-key-"+String(cursor+2+2*i).padStart(6,"0")+".invalid"
+   }));
+   assert.deepEqual(result.rows,expected);
+   const samples=[];
+   for(let round=0;round<5;round++){
+     const plan=(await db.query("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON, TIMING OFF) "+keyset,params)).rows[0]["QUERY PLAN"][0];
+     assert.equal(plan.Plan["Actual Rows"],expected.length);
+     samples.push({executionMs:plan["Execution Time"],localHit:plan.Plan["Local Hit Blocks"]??0,localRead:plan.Plan["Local Read Blocks"]??0,
+       tempWritten:plan.Plan["Temp Written Blocks"]??0,nodes:flatten(plan.Plan).map(node=>({type:node["Node Type"],index:node["Index Name"],rows:node["Actual Rows"],loops:node["Actual Loops"]}))});
+   }
+   console.log("NODE8P_NOVELTY_KEYSET "+JSON.stringify({history:101000,cursor,expected:expected.length,samples}));
+ }
+ const mb=await db.query(keyset,["HASH","sha256:"+String(900).padStart(64,"0"),100,"malware.malwarebazaar.first_seen_hashes"]);
+ assert.equal(mb.rowCount,100);
+ assert.equal(mb.rows[0]?.entity_key,"sha256:"+String(901).padStart(64,"0"));
 } finally {try{await db.query("ROLLBACK");}finally{await db.end();}}
