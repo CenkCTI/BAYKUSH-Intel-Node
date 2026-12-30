@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { enqueueCanonicalIdentities } from "../src/measurement/projection/incremental-canonical.js";
-import { enqueueRawIdentities } from "../src/measurement/projection/incremental-raw.js";
+import { enqueueRawIdentities, drainRawOutboxTransaction } from "../src/measurement/projection/incremental-raw.js";
 import { LEGACY_CANONICAL_SELECT, LEGACY_RAW_SELECT, RAW_MEASUREMENT_KEYS } from "../src/measurement/projection/candidate-sql.js";
 import { pool } from "../src/db/pool.js";
 import { applyMeasurementFactCandidate } from "../src/measurement/projection/runtime.js";
@@ -107,9 +107,14 @@ async function run(): Promise<void> {
     assert.ok(pendingBefore.rows.length > 0);
     const pendingIds = pendingBefore.rows.map(row=>row.raw_record_id);
     await client.query("SAVEPOINT node8p_raw_atomicity");
-    assert.equal(await enqueueRawIdentities((sql, values) => client.query(sql, values), rawIds), rawExpected.rowCount);
-    const ack = await client.query("UPDATE raw_measurement_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE raw_record_id=ANY($1::uuid[]) AND processed_at IS NULL",[pendingIds]);
-    assert.equal(ack.rowCount,pendingIds.length);
+    // Isolate pending candidates inside the rolled-back acceptance transaction.
+    await client.query("UPDATE raw_measurement_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE processed_at IS NULL AND NOT(raw_record_id=ANY($1::uuid[]))",[pendingIds]);
+    await client.query("UPDATE raw_measurement_outbox SET processed_at=NULL WHERE raw_record_id=ANY($1::uuid[])",[rawIds]);
+    const drained = await drainRawOutboxTransaction(client,250);
+    assert.equal(drained.processed,rawIds.length);
+    assert.equal(drained.enqueued,rawExpected.rowCount);
+    const acknowledged = await client.query("SELECT raw_record_id FROM raw_measurement_outbox WHERE raw_record_id=ANY($1::uuid[]) AND processed_at IS NOT NULL",[rawIds]);
+    assert.equal(acknowledged.rowCount,rawIds.length);
     await assert.rejects(client.query("SELECT 1/0"));
     await client.query("ROLLBACK TO SAVEPOINT node8p_raw_atomicity");
     await client.query("RELEASE SAVEPOINT node8p_raw_atomicity");
