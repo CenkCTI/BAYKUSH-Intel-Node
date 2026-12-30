@@ -106,6 +106,7 @@ try {
   await verifyRoleAttributes();
 
   await transactional("api", async (pool) => {
+    await expectDenied(pool, "SELECT canonical_record_id FROM canonical_measurement_outbox LIMIT 0", "API outbox read");
     await expectAllowed(pool, "SELECT source_key FROM source_definitions LIMIT 1", "API SELECT");
     await expectDenied(pool, "INSERT INTO runtime_heartbeats(component,instance_id,heartbeat_at) VALUES('API','node8c-test',now())", "API INSERT");
     await expectDenied(pool, "UPDATE source_definitions SET display_name=display_name WHERE false", "API UPDATE");
@@ -117,6 +118,9 @@ try {
   });
 
   await transactional("ingest", async (pool) => {
+    await expectAllowed(pool, "INSERT INTO canonical_measurement_outbox(canonical_record_id) SELECT id FROM canonical_evidence_records WHERE false ON CONFLICT DO NOTHING", "ingest outbox enqueue");
+    await expectDenied(pool, "UPDATE canonical_measurement_outbox SET processed_at=now() WHERE false", "ingest outbox acknowledgement");
+    await expectDenied(pool, "SELECT canonical_record_id FROM canonical_measurement_outbox LIMIT 0", "ingest outbox read");
     await expectAllowed(pool, "INSERT INTO runtime_heartbeats(component,instance_id,heartbeat_at) VALUES('WORKER','node8c-ingest',now())", "ingest heartbeat INSERT");
     await expectAllowed(pool, "UPDATE raw_source_records SET payload=payload WHERE false", "ingest raw UPDATE surface");
     await expectAllowed(pool, "UPDATE historical_backfill_segments SET updated_at=updated_at WHERE false", "ingest backfill UPDATE surface");
@@ -125,6 +129,10 @@ try {
   });
 
   await transactional("projection", async (pool) => {
+    await expectAllowed(pool, "SELECT canonical_record_id FROM canonical_measurement_outbox WHERE processed_at IS NULL LIMIT 1 FOR UPDATE SKIP LOCKED", "projection outbox claim");
+    await expectAllowed(pool, "UPDATE canonical_measurement_outbox SET processed_at=now() WHERE false", "projection outbox acknowledgement");
+    await expectDenied(pool, "DELETE FROM canonical_measurement_outbox WHERE false", "projection outbox delete");
+    await expectDenied(pool, "INSERT INTO canonical_measurement_outbox(canonical_record_id) SELECT id FROM canonical_evidence_records WHERE false", "projection outbox enqueue");
     await expectAllowed(pool, "INSERT INTO runtime_heartbeats(component,instance_id,heartbeat_at) VALUES('MEASUREMENT','node8c-projection',now())", "projection heartbeat INSERT");
     await expectAllowed(pool, "UPDATE entity_observation_heads SET updated_at=updated_at WHERE false", "projection entity UPDATE surface");
     await expectAllowed(pool, "DELETE FROM measurement_dirty_buckets WHERE false", "projection dirty-work DELETE");
@@ -134,6 +142,7 @@ try {
   });
 
   await transactional("stream", async (pool) => {
+    await expectDenied(pool, "SELECT canonical_record_id FROM canonical_measurement_outbox LIMIT 0", "stream outbox read");
     await expectAllowed(pool, "INSERT INTO runtime_heartbeats(component,instance_id,heartbeat_at) VALUES('STREAM_WORKER','node8c-stream',now())", "stream heartbeat INSERT");
     await expectAllowed(pool, "UPDATE stream_sessions SET updated_at=updated_at WHERE false", "stream session UPDATE surface");
     await expectAllowed(pool, "DELETE FROM stream_segment_payloads WHERE false", "stream retention DELETE");
@@ -142,6 +151,7 @@ try {
   });
 
   await transactional("recovery", async (pool) => {
+    await expectDenied(pool, "SELECT canonical_record_id FROM canonical_measurement_outbox LIMIT 0", "recovery outbox read");
     await expectAllowed(pool, "INSERT INTO runtime_heartbeats(component,instance_id,heartbeat_at) VALUES('RECOVERY_WORKER','node8c-recovery',now())", "recovery heartbeat INSERT");
     await expectAllowed(pool, "UPDATE stream_recovery_requests SET updated_at=updated_at WHERE false", "recovery request UPDATE surface");
     await expectAllowed(pool, "UPDATE routing_recovery_minute_heads SET updated_at=updated_at WHERE false", "recovery routing UPDATE surface");
