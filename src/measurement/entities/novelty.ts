@@ -1,6 +1,6 @@
 import type { PoolClient } from "pg";
 import { pool, withTransaction } from "../../db/pool.js";
-import { applyMeasurementFactCandidate } from "../projection/runtime.js";
+import { applyMeasurementFactCandidate, DirtyBucketAccumulator } from "../projection/runtime.js";
 import { makeCandidate } from "../projection/utils.js";
 
 interface NoveltyRow {
@@ -110,7 +110,7 @@ export async function syncNoveltyFacts(limit = 100): Promise<number> {
   return processed;
 }
 
-export async function applyNoveltyRow(client: PoolClient, row: NoveltyRow): Promise<void> {
+export async function applyNoveltyRow(client: PoolClient, row: NoveltyRow, dirtyBuckets?: DirtyBucketAccumulator): Promise<void> {
     const candidate = makeCandidate({
       measurementKey: row.measurement_key,
       identity: { entityType: row.entity_type, entityKey: row.entity_key },
@@ -134,6 +134,7 @@ export async function applyNoveltyRow(client: PoolClient, row: NoveltyRow): Prom
         sourceDefinitionId: row.first_source_definition_id,
         candidate,
         reason: "ENTITY_HISTORY_CHANGED",
+        ...(dirtyBuckets ? { dirtyBuckets } : {}),
       });
 
       const head = await client.query<{ current_fact_id: string }>(
@@ -163,7 +164,7 @@ export async function applyNoveltyRow(client: PoolClient, row: NoveltyRow): Prom
 }
 
 /** Staged consumer; do not wire into worker until concurrency and activation gates pass. */
-export async function drainNoveltyOutboxTransaction(client: PoolClient, limit: number): Promise<number> {
+export async function drainNoveltyOutboxTransaction(client: PoolClient, limit: number, coalesce = false): Promise<number> {
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
     throw new Error("Invalid novelty outbox batch limit");
   }
@@ -177,6 +178,7 @@ export async function drainNoveltyOutboxTransaction(client: PoolClient, limit: n
     WHERE processed_at IS NULL
     ORDER BY created_at, entity_history_revision_id
     LIMIT $1 FOR UPDATE SKIP LOCKED`, [limit]);
+  const dirtyBuckets = coalesce ? new DirtyBucketAccumulator() : undefined;
   let processed = 0;
   for (const event of claimed.rows) {
     const head = await client.query(`
@@ -234,7 +236,7 @@ export async function drainNoveltyOutboxTransaction(client: PoolClient, limit: n
           SELECT 1 FROM entity_history_measurement_receipts
           WHERE entity_history_revision_id=$1 AND measurement_calculation_id=$2`,
           [row.history_revision_id, row.calculation_id]);
-        if (!receipt.rowCount) await applyNoveltyRow(client, row);
+        if (!receipt.rowCount) await applyNoveltyRow(client, row, dirtyBuckets);
       }
     }
     const ack = await client.query(`
@@ -244,6 +246,7 @@ export async function drainNoveltyOutboxTransaction(client: PoolClient, limit: n
     if (ack.rowCount !== 1) throw new Error("Novelty outbox acknowledgement mismatch");
     processed += 1;
   }
+  await dirtyBuckets?.flush(client);
   return processed;
 }
 
