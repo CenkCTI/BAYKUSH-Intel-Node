@@ -87,9 +87,21 @@ async function run(): Promise<void> {
     assert.equal(new Set(rawInputs.rows.map(row => row.source_key)).size, 2, "RAW parity requires KEV and EPSS fixtures");
     const rawIds = rawInputs.rows.map(row => row.id);
     await client.query("SAVEPOINT node8p_raw_parity");
+    const rawVersions = await client.query<{id:string;measurement_definition_id:string}>(
+      `INSERT INTO measurement_calculation_versions(measurement_definition_id,calculation_version,projector_key,aggregation_kind,calculation_metadata,calculation_sha256)
+       SELECT c.measurement_definition_id,'node8p-raw-acceptance-v2',c.projector_key,c.aggregation_kind,c.calculation_metadata,repeat('b',64)
+       FROM measurement_definition_heads h JOIN measurement_calculation_versions c ON c.id=h.active_calculation_id
+       WHERE h.measurement_key=ANY($1::text[]) RETURNING id,measurement_definition_id`, [[...RAW_MEASUREMENT_KEYS]]);
+    assert.equal(rawVersions.rowCount,RAW_MEASUREMENT_KEYS.length);
+    for (const version of rawVersions.rows) {
+      await client.query("UPDATE measurement_definition_heads SET active_calculation_id=$1 WHERE active_definition_id=$2",[version.id,version.measurement_definition_id]);
+    }
+    await client.query("UPDATE source_definitions SET enabled=true WHERE id IN (SELECT source_definition_id FROM raw_source_records WHERE id=ANY($1::uuid[]))",[rawIds]);
+
     const scopedRaw = LEGACY_RAW_SELECT.replace("WHERE source.enabled = true", "WHERE raw.id=ANY($3::uuid[]) AND source.enabled = true");
     const rawExpected = await client.query(`SELECT * FROM (${scopedRaw}) AS candidates(calculation_id,target_kind,raw_id,source_id,projector_key,state)`, [[...RAW_MEASUREMENT_KEYS],5000,rawIds]);
     assert.ok(rawExpected.rowCount, "RAW parity requires missing jobs");
+    assert.equal(new Set(rawExpected.rows.map(row => row.source_id)).size,2,"both providers must produce candidates");
     assert.equal(await enqueueRawIdentities((sql, values) => client.query(sql, values), rawIds), rawExpected.rowCount);
     const rawActual = await client.query(`SELECT measurement_calculation_id AS calculation_id,target_kind,raw_record_id AS raw_id,source_definition_id AS source_id,projector_key,state FROM measurement_projection_jobs WHERE raw_record_id=ANY($1::uuid[])`, [rawIds]);
     const rawKey = (row:Record<string,unknown>) => JSON.stringify([row.calculation_id,row.target_kind,row.raw_id,row.source_id,row.projector_key,row.state]);
