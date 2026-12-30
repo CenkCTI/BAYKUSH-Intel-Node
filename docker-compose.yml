@@ -104,6 +104,7 @@ services:
       <<: *node-env
       NODE_INSTANCE_ID: measurement-1
       NODE8P_NOVELTY_INCREMENTAL_ENABLED: ${NODE8P_NOVELTY_INCREMENTAL_ENABLED:-false}
+      NODE8P_NOVELTY_COALESCING_ENABLED: ${NODE8P_NOVELTY_COALESCING_ENABLED:-false}
     depends_on:
       migrate:
         condition: service_completed_successfully

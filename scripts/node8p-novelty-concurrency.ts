@@ -202,9 +202,10 @@ async function runPair(times: Date[], probe: boolean, workers = 2, batch = 1, co
     if (probe) { assert.ok(b); await probeLock(guard, a, b); const first=await a.query<{entity_history_revision_id:string}>(
       "SELECT entity_history_revision_id FROM entity_novelty_outbox WHERE entity_history_revision_id=ANY($1::uuid[]) ORDER BY created_at,entity_history_revision_id LIMIT 1",[ids]);
       const id=first.rows[0]?.entity_history_revision_id; assert.ok(id); await probeHistoryWriter(guard,a,b,id); }
-    if (coalesce) {
+    // Symmetric rollback pre-warm: neither benchmark variant receives an exclusive cache advantage.
+    {
       await beginWorker(a);
-      assert.equal(await drainNoveltyOutboxTransaction(a,batch,true),batch);
+      assert.equal(await drainNoveltyOutboxTransaction(a,batch,coalesce),batch);
       await a.query("ROLLBACK");
       assert.equal((await a.query("SELECT 1 FROM entity_novelty_outbox WHERE entity_history_revision_id=ANY($1::uuid[]) AND processed_at IS NULL",[ids])).rowCount,times.length);
       assert.equal((await a.query("SELECT 1 FROM entity_history_measurement_receipts WHERE entity_history_revision_id=ANY($1::uuid[])",[ids])).rowCount,0);

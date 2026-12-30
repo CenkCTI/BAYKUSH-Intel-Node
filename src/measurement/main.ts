@@ -55,7 +55,7 @@ async function measurementLoop(): Promise<void> {
       let incrementalNovelty = 0;
       if (measurementConfig.incrementalNoveltyEnabled) {
         const batch = Math.min(measurementConfig.noveltyBatch, 100);
-        incrementalNovelty += await incrementalStage("noveltyOutbox", () => withTransaction(client => drainNoveltyOutboxTransaction(client, batch)));
+        incrementalNovelty += await incrementalStage("noveltyOutbox", () => withTransaction(client => drainNoveltyOutboxTransaction(client, batch, measurementConfig.noveltyCoalescingEnabled)));
         incrementalNovelty += await incrementalStage("noveltyReconciliation", () => withTransaction(client => reconcileNoveltyCalculationTransaction(client, batch)));
       }
       const novelty = await telemetry.measure("novelty", () => syncNoveltyFacts(measurementConfig.noveltyBatch));

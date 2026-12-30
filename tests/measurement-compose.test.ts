@@ -13,3 +13,11 @@ describe("NODE-3 measurement container boundary", () => {
     expect(compose).not.toContain("NEXT_PUBLIC_SUPABASE_URL");
   });
 });
+
+for(const path of ["docker-compose.yml","docker-compose.node3.yml","deploy/production/compose.yml"]){
+  it("keeps novelty modes opt-in in "+path,async()=>{
+    const compose=await readFile(path,"utf8");
+    expect(compose).toContain("NODE8P_NOVELTY_INCREMENTAL_ENABLED: ${NODE8P_NOVELTY_INCREMENTAL_ENABLED:-false}");
+    expect(compose).toContain("NODE8P_NOVELTY_COALESCING_ENABLED: ${NODE8P_NOVELTY_COALESCING_ENABLED:-false}");
+  });
+}
