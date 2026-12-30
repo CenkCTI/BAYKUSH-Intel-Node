@@ -156,6 +156,60 @@ async function run(): Promise<void> {
     }
   }
 
+  // Eligible events share the same calculation and time buckets. Commit each worker
+  // independently: waiting for both drains before commit would manufacture a lock cycle.
+  const factGuard=await pool.connect();
+  const factA=await pool.connect();
+  const factB=await pool.connect();
+  try {
+    await factGuard.query("BEGIN");
+    await factGuard.query("SET LOCAL statement_timeout='30s'");
+    await factGuard.query("SELECT entity_history_revision_id FROM entity_novelty_outbox WHERE processed_at IS NULL FOR UPDATE");
+    await factA.query("BEGIN");
+    const fixtures=await factA.query<{id:string}>(`
+      INSERT INTO entity_history_revisions(entity_key,entity_type,revision_number,first_seen_time,last_seen_time,
+        first_source_definition_id,last_source_definition_id,observation_count,source_count,revision_acquisition_basis,input_fingerprint)
+      SELECT 'node8p-concurrent-fact-'||gen_random_uuid()::text||'.invalid','DOMAIN',1,now(),now(),s.id,s.id,1,1,'LIVE_INCREMENTAL',repeat('d',64)
+      FROM source_definitions s CROSS JOIN generate_series(1,2) WHERE s.source_key='THREATFOX' RETURNING id`);
+    const ids=fixtures.rows.map(row=>row.id);
+    assert.equal(ids.length,2);
+    await factA.query(`INSERT INTO entity_history_heads(entity_key,entity_type,current_revision_id,first_seen_time,first_seen_date,last_seen_time,last_seen_date,first_source_definition_id,last_source_definition_id,observation_count,source_count,revision_acquisition_basis)
+      SELECT entity_key,entity_type,id,first_seen_time,first_seen_date,last_seen_time,last_seen_date,first_source_definition_id,last_source_definition_id,observation_count,source_count,revision_acquisition_basis FROM entity_history_revisions WHERE id=ANY($1::uuid[])`,[ids]);
+    await factA.query("INSERT INTO entity_novelty_outbox(entity_history_revision_id) SELECT unnest($1::uuid[])",[ids]);
+    await factA.query("COMMIT");
+    for(const worker of [factA,factB]){
+      await worker.query("BEGIN");
+      await worker.query("SET LOCAL statement_timeout='10s'");
+      await worker.query("SET LOCAL lock_timeout='2s'");
+    }
+    const start=performance.now();
+    const results=await Promise.allSettled([factA,factB].map(async worker=>{
+      try {
+        const count=await drainNoveltyOutboxTransaction(worker,1);
+        assert.equal(count,1);
+        await worker.query("COMMIT");
+        return count;
+      } catch(error) {
+        await worker.query("ROLLBACK").catch(()=>{});
+        throw error;
+      }
+    }));
+    assert.deepEqual(results,[{status:"fulfilled",value:1},{status:"fulfilled",value:1}]);
+    const elapsedMs=performance.now()-start;
+    assert.equal((await factA.query(`SELECT 1 FROM entity_history_measurement_receipts r JOIN measurement_definition_heads h ON h.active_calculation_id=r.measurement_calculation_id WHERE h.measurement_key='ioc.threatfox.first_seen_indicators' AND r.entity_history_revision_id=ANY($1::uuid[])`,[ids])).rowCount,2);
+    assert.equal((await factA.query("SELECT 1 FROM measurement_fact_inputs WHERE entity_history_revision_id=ANY($1::uuid[])",[ids])).rowCount,2);
+    assert.equal((await factA.query("SELECT 1 FROM entity_novelty_outbox WHERE entity_history_revision_id=ANY($1::uuid[]) AND processed_at IS NOT NULL",[ids])).rowCount,2);
+    await factA.query("BEGIN");
+    assert.equal(await drainNoveltyOutboxTransaction(factA,1),0);
+    await factA.query("ROLLBACK");
+    console.log("NODE8P_NOVELTY_CONCURRENT_FACT "+JSON.stringify({workers:2,batch:1,processed:2,elapsedMs,scope:"eligible-shared-bucket-commit"}));
+  } finally {
+    for(const connection of [factA,factB,factGuard]){
+      await connection.query("ROLLBACK").catch(()=>{});
+      connection.release();
+    }
+  }
+
   const client = await pool.connect();
   const checks: CheckResult[] = [];
   try {
