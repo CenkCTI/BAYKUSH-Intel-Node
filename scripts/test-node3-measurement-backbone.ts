@@ -137,14 +137,17 @@ async function run(): Promise<void> {
 
 
 
-    // Isolate an existing obsolete revision event in the rolled-back acceptance transaction.
+    // Deterministic obsolete revision: immutable fixture with no current head.
     await client.query("SAVEPOINT node8p_novelty");
     const obsolete = await client.query<{id:string}>(`
-      SELECT r.id FROM entity_history_revisions r
-      WHERE NOT EXISTS (SELECT 1 FROM entity_history_heads h WHERE h.current_revision_id=r.id)
-      ORDER BY r.id LIMIT 1`);
-    if (obsolete.rows[0]) {
-      const id = obsolete.rows[0].id;
+      INSERT INTO entity_history_revisions(
+        entity_key,entity_type,revision_number,first_seen_time,last_seen_time,
+        first_source_definition_id,last_source_definition_id,observation_count,
+        source_count,revision_acquisition_basis,input_fingerprint)
+      VALUES ('node8p-novelty-obsolete.invalid','DOMAIN',1,now(),now(),
+        $1,$1,1,1,'LIVE_INCREMENTAL',repeat('c',64)) RETURNING id`, [sourceDefinitionId]);
+    const id = obsolete.rows[0]?.id;
+    assert.ok(id, "deterministic obsolete fixture required");
       await client.query("UPDATE entity_novelty_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE processed_at IS NULL");
       await client.query(`INSERT INTO entity_novelty_outbox(entity_history_revision_id) VALUES ($1)
         ON CONFLICT (entity_history_revision_id) DO UPDATE SET processed_at=NULL`, [id]);
@@ -157,9 +160,6 @@ async function run(): Promise<void> {
       assert.equal(pending.rowCount, 1);
       assert.equal(await drainNoveltyOutboxTransaction(client, 1), 1);
       checks.push({check:"novelty-obsolete-replay-ack-rollback",accepted:true});
-    } else {
-      console.log("NODE8P novelty obsolete fixture unavailable; replay acceptance not exercised");
-    }
     await client.query("ROLLBACK TO SAVEPOINT node8p_novelty");
     await client.query("RELEASE SAVEPOINT node8p_novelty");
     await assert.rejects(drainNoveltyOutboxTransaction(client, 0), /Invalid novelty/);
