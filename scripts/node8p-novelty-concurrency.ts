@@ -73,9 +73,9 @@ async function probeLock(observer: PoolClient, owner: PoolClient, waiter: PoolCl
   console.log("NODE8P_NOVELTY_LOCK_PROBE " + JSON.stringify({ scope: "forced-shared-bucket-rollback", ...sample }));
 }
 
-async function commitOne(client: PoolClient, batch: number) {
+async function commitOne(client: PoolClient, batch: number, coalesce: boolean) {
   try {
-    assert.equal(await drainNoveltyOutboxTransaction(client, batch), batch);
+    assert.equal(await drainNoveltyOutboxTransaction(client, batch, coalesce), batch);
     // Each worker must be able to release its locks without waiting for its peer.
     await client.query("COMMIT");
   } catch (error) {
@@ -84,7 +84,7 @@ async function commitOne(client: PoolClient, batch: number) {
   }
 }
 
-async function runPair(times: Date[], probe: boolean, workers = 2, batch = 1) {
+async function runPair(times: Date[], probe: boolean, workers = 2, batch = 1, coalesce = false) {
   const guard = await pool.connect();
   const connections: PoolClient[] = [];
   try {
@@ -98,12 +98,22 @@ async function runPair(times: Date[], probe: boolean, workers = 2, batch = 1) {
     await guard.query("SELECT entity_history_revision_id FROM entity_novelty_outbox WHERE processed_at IS NULL FOR UPDATE");
     const ids = await seedPair(a, times);
     if (probe) { assert.ok(b); await probeLock(guard, a, b); }
+    if (coalesce) {
+      await beginWorker(a);
+      assert.equal(await drainNoveltyOutboxTransaction(a,batch,true),batch);
+      await a.query("ROLLBACK");
+      assert.equal((await a.query("SELECT 1 FROM entity_novelty_outbox WHERE entity_history_revision_id=ANY($1::uuid[]) AND processed_at IS NULL",[ids])).rowCount,times.length);
+      assert.equal((await a.query("SELECT 1 FROM entity_history_measurement_receipts WHERE entity_history_revision_id=ANY($1::uuid[])",[ids])).rowCount,0);
+      assert.equal((await a.query("SELECT 1 FROM measurement_fact_inputs WHERE entity_history_revision_id=ANY($1::uuid[])",[ids])).rowCount,0);
+      assert.equal((await a.query("SELECT 1 FROM measurement_facts f JOIN entity_history_revisions e ON e.entity_key=f.entity_key WHERE e.id=ANY($1::uuid[])",[ids])).rowCount,0);
+      assert.equal((await a.query("SELECT 1 FROM measurement_dirty_buckets")).rowCount,0);
+    }
     assert.equal(times.length % (workers * batch), 0);
     const start = performance.now();
     const results = await Promise.allSettled(connections.map(async client => {
       for (let i=0; i<times.length/(workers*batch); i++) {
         await beginWorker(client);
-        await commitOne(client, batch);
+        await commitOne(client, batch, coalesce);
       }
     }));
     const elapsedMs = performance.now() - start;
@@ -145,6 +155,12 @@ async function aggregatePair(calculation: string, days: Date[], records = 2) {
     SELECT measurement_calculation_id AS calc, granularity, bucket_start AS start, scope_key AS scope,
       dirty_revision::int AS n FROM measurement_dirty_buckets`);
   assert.deepEqual(keys(dirty.rows).sort(), expected.sort(), "unexpected dirty bucket identity or revision");
+  const reasons = await pool.query<{ dirty_reasons: string[]; lease_owner: string | null; lease_expires_at: Date | null }>("SELECT dirty_reasons,lease_owner,lease_expires_at FROM measurement_dirty_buckets");
+  for (const row of reasons.rows) {
+    assert.deepEqual(row.dirty_reasons,Array.from({length:count},()=>"ENTITY_HISTORY_CHANGED"));
+    assert.equal(row.lease_owner,null);
+    assert.equal(row.lease_expires_at,null);
+  }
   for (let i = 0; i < expected.length; i++) {
     assert.equal(await aggregationTick("node8p-concurrent-fact"), true);
   }
@@ -218,4 +234,18 @@ export async function testConcurrentNoveltyFacts() {
       }
     }
   }
+  // Paired committed runs, alternating variants and fresh bucket keys.
+  for (let round=0; round<=4; round++) {
+    for (const workers of [1,2,4]) {
+      for (const coalesce of round%2===0 ? [false,true] : [true,false]) {
+        const date=nextDay();
+        const elapsedMs=await runPair(Array.from({length:8},()=>date),false,workers,2,coalesce);
+        const lifecycle=await aggregatePair(calculation,[date],8);
+        if (round>0) console.log("NODE8P_NOVELTY_COALESCING "+JSON.stringify({
+          workers,batch:2,coalesce,processed:8,elapsedMs,round,...lifecycle,
+        }));
+      }
+    }
+  }
+
 }
