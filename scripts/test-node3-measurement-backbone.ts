@@ -1,6 +1,8 @@
+import { initialBacklogCursor, replayMeasurementBacklogPage } from "../src/measurement/backlog-replay.js";
+import { discoverCoverageJobsTransaction } from "../src/measurement/coverage/runtime.js";
 import { drainCoverageOutboxTransaction } from "../src/measurement/coverage/incremental.js";
 import { testConcurrentNoveltyFacts } from "./node8p-novelty-concurrency.js";
-import { drainNoveltyOutboxTransaction, reconcileNoveltyCalculationTransaction } from "../src/measurement/entities/novelty.js";
+import { drainNoveltyOutboxTransaction, reconcileNoveltyCalculationTransaction, syncNoveltyFactsAcceptanceTransaction } from "../src/measurement/entities/novelty.js";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { enqueueCanonicalIdentities } from "../src/measurement/projection/incremental-canonical.js";
@@ -180,6 +182,36 @@ async function run(): Promise<void> {
   ];
   try {
     await client.query("BEGIN");
+    // Real migrated-schema historical replay, with rollback/restart and
+    // exact legacy residual probes. No fixture rows survive this savepoint.
+    await client.query("SAVEPOINT node8p_4d_real_replay");
+    await client.query("UPDATE source_definitions SET enabled=true WHERE id=$1",[sourceDefinitionId]);
+    const checkpoints=async()=> (await client.query("SELECT md5(COALESCE(string_agg(to_jsonb(c)::text,'' ORDER BY source_definition_id),'')) AS digest FROM source_checkpoints c")).rows[0];
+    const checkpointBefore=await checkpoints();
+    for(const target of ["canonical","raw","coverage"] as const){
+      await client.query("SAVEPOINT node8p_4d_restart");
+      const first=await replayMeasurementBacklogPage(client,target,initialBacklogCursor(),1);
+      await client.query("ROLLBACK TO SAVEPOINT node8p_4d_restart");
+      const restarted=await replayMeasurementBacklogPage(client,target,initialBacklogCursor(),1);
+      assert.deepEqual(restarted,first,"Replay rollback must restore identical work");
+      await client.query("ROLLBACK TO SAVEPOINT node8p_4d_restart");
+      await client.query("RELEASE SAVEPOINT node8p_4d_restart");
+      let cursor=initialBacklogCursor(),inspected=0,enqueued=0;
+      for(let page=0;page<1000&&!cursor.complete;page++){
+        const result=await replayMeasurementBacklogPage(client,target,cursor,100);
+        assert.ok(result.inspected<=100);
+        cursor=result.cursor;inspected+=result.inspected;enqueued+=result.enqueued;
+      }
+      assert.equal(cursor.complete,true);
+      console.log("NODE8P_BACKLOG_REAL_REPLAY "+JSON.stringify({target,inspected,enqueued,rollbackRestart:true}));
+    }
+    assert.equal((await client.query(LEGACY_CANONICAL_SELECT,[1])).rowCount,0);
+    assert.equal((await client.query(LEGACY_RAW_SELECT,[[...RAW_MEASUREMENT_KEYS],1])).rowCount,0);
+    assert.equal(await discoverCoverageJobsTransaction(client,1),0);
+    assert.deepEqual(await checkpoints(),checkpointBefore);
+    await client.query("ROLLBACK TO SAVEPOINT node8p_4d_real_replay");
+    await client.query("RELEASE SAVEPOINT node8p_4d_real_replay");
+    checks.push({check:"node8p-4d-real-replay-legacy-residual-checkpoint-rollback",accepted:true});
     // Coverage uses one durable job identity per terminal run, including a
     // reopened run that becomes terminal again before the initial handoff.
     await client.query("SAVEPOINT node8p_coverage_handoff");
@@ -451,6 +483,54 @@ async function run(): Promise<void> {
     assert.equal(crossTypeIds.length,3);
     await client.query(`INSERT INTO entity_history_heads(entity_key,entity_type,current_revision_id,first_seen_time,first_seen_date,last_seen_time,last_seen_date,first_source_definition_id,last_source_definition_id,observation_count,source_count,revision_acquisition_basis)
       SELECT entity_key,entity_type,id,first_seen_time,first_seen_date,last_seen_time,last_seen_date,first_source_definition_id,last_source_definition_id,observation_count,source_count,revision_acquisition_basis FROM entity_history_revisions WHERE id=ANY($1::uuid[])`,[crossTypeIds]);
+    // Same durable history, three discovery variants: compare exact fact
+    // identity/value/revision provenance, receipts and dirty-bucket state.
+    const parityIds=[nid,...crossTypeIds];
+    const paritySnapshot=async()=>({
+      facts:(await client.query(`SELECT i.entity_history_revision_id,i.input_role,f.measurement_calculation_id,f.fact_key,
+        f.revision_number,f.fact_state,f.source_definition_id,f.fact_kind,f.event_time,f.event_date,f.time_precision,f.numeric_value,
+        f.entity_key,f.entity_type,f.dimensions,f.acquisition_basis,f.source_model_version,f.input_fingerprint,
+        (h.current_fact_id=f.id) AS current
+        FROM measurement_fact_inputs i JOIN measurement_facts f ON f.id=i.measurement_fact_id
+        JOIN measurement_fact_heads h ON h.measurement_calculation_id=f.measurement_calculation_id AND h.fact_key=f.fact_key
+        WHERE i.entity_history_revision_id=ANY($1::uuid[]) ORDER BY i.entity_history_revision_id,f.measurement_calculation_id,f.fact_key,f.revision_number`,[parityIds])).rows,
+      receipts:(await client.query("SELECT entity_history_revision_id,measurement_calculation_id FROM entity_history_measurement_receipts WHERE entity_history_revision_id=ANY($1::uuid[]) ORDER BY entity_history_revision_id,measurement_calculation_id",[parityIds])).rows,
+      buckets:(await client.query(`SELECT measurement_calculation_id,granularity,bucket_start,bucket_end,scope_key,dirty_revision,dirty_reasons
+        FROM measurement_dirty_buckets WHERE measurement_calculation_id=$1 ORDER BY granularity,bucket_start,scope_key`,[nc])).rows
+    });
+    let noveltyExpected:Awaited<ReturnType<typeof paritySnapshot>>|undefined;
+    for(const mode of ["legacy","dual","incremental-replay"] as const){
+      await client.query("SAVEPOINT node8p_novelty_4d_parity");
+      try{
+        const started=performance.now();
+        if(mode!=="legacy"){
+          assert.equal(await drainNoveltyOutboxTransaction(client,100,true),1);
+          await client.query("UPDATE novelty_calculation_reconciliation SET state='COMPLETE',completed_at=now()");
+          await client.query("UPDATE novelty_calculation_reconciliation SET state='PENDING',completed_at=NULL,cursor_entity_type=NULL,cursor_entity_key=NULL WHERE measurement_calculation_id=$1",[nc]);
+          for(let batch=0;batch<100;batch++){
+            if(await reconcileNoveltyCalculationTransaction(client,100)===0)break;
+            assert.ok(batch<99,"Novelty reconciliation must converge");
+          }
+        }
+        if(mode!=="incremental-replay"){
+          for(let batch=0;batch<100;batch++){
+            if(await syncNoveltyFactsAcceptanceTransaction(client,100)===0)break;
+            assert.ok(batch<99,"Legacy novelty discovery must converge");
+          }
+        }
+        const elapsedMs=performance.now()-started;
+        const snapshot=await paritySnapshot();
+        assert.equal(snapshot.receipts.length,parityIds.length);
+        assert.equal(snapshot.facts.length,parityIds.length);
+        if(noveltyExpected)assert.deepEqual(snapshot,noveltyExpected);
+        else noveltyExpected=snapshot;
+        console.log("NODE8P_BACKLOG_NOVELTY_PARITY "+JSON.stringify({mode,elapsedMs,facts:snapshot.facts.length,receipts:snapshot.receipts.length,buckets:snapshot.buckets.length,scope:"actual-migrated-savepoint"}));
+      }finally{
+        await client.query("ROLLBACK TO SAVEPOINT node8p_novelty_4d_parity");
+        await client.query("RELEASE SAVEPOINT node8p_novelty_4d_parity");
+      }
+    }
+    checks.push({check:"node8p-4d-novelty-exact-fact-receipt-dirty-parity",accepted:true});
     await client.query("UPDATE novelty_calculation_reconciliation SET state='COMPLETE',completed_at=now()");
     await client.query(`UPDATE novelty_calculation_reconciliation SET state='PENDING',completed_at=NULL,
       cursor_entity_type=NULL,cursor_entity_key=NULL WHERE measurement_calculation_id=$1`,[nc]);

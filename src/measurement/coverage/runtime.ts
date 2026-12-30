@@ -124,12 +124,12 @@ async function markMeasurementBucketsForCoverage(
   );
 }
 
-export async function discoverCoverageJobs(limit = 250): Promise<number> {
+export async function discoverCoverageJobsTransaction(client: Pick<PoolClient, "query">, limit: number): Promise<number> {
   if (!Number.isInteger(limit) || limit < 1 || limit > 5_000) {
     throw new Error("Invalid coverage discovery limit");
   }
 
-  const result = await pool.query(
+  const result = await client.query(
     `INSERT INTO coverage_reconciliation_jobs(
        collection_run_id,source_definition_id,state
      )
@@ -145,7 +145,11 @@ export async function discoverCoverageJobs(limit = 250): Promise<number> {
      ON CONFLICT (collection_run_id) DO NOTHING`,
     [limit],
   );
-  const enqueued = result.rowCount ?? 0;
+  return result.rowCount ?? 0;
+}
+
+export async function discoverCoverageJobs(limit = 250): Promise<number> {
+  const enqueued = await discoverCoverageJobsTransaction(pool,limit);
   observeCommittedQueueTransition("committedEnqueued", enqueued);
   return enqueued;
 }

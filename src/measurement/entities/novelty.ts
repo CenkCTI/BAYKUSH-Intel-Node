@@ -27,12 +27,12 @@ interface NoveltyRow {
   calculation_id: string;
 }
 
-export async function syncNoveltyFacts(limit = 100): Promise<number> {
+async function selectLegacyNoveltyRows(client:Pick<PoolClient,"query">,limit:number):Promise<NoveltyRow[]> {
   if (!Number.isInteger(limit) || limit < 1 || limit > 1_000) {
     throw new Error("Invalid novelty batch limit");
   }
 
-  const rows = await pool.query<NoveltyRow>(
+  const rows = await client.query<NoveltyRow>(
     `SELECT h.current_revision_id AS history_revision_id,
             h.entity_key,h.entity_type,h.first_seen_time,h.first_seen_date::text,
             h.first_source_definition_id,source.source_key AS first_source_key,
@@ -81,11 +81,10 @@ export async function syncNoveltyFacts(limit = 100): Promise<number> {
     [limit],
   );
 
-  let processed = 0;
-  for (const row of rows.rows) {
-    if (!row.measurement_key || !row.calculation_id) continue;
+  return rows.rows;
+}
 
-    const applied = await withTransaction(async client => {
+async function applyLegacyNoveltyIfCurrent(client:PoolClient,row:NoveltyRow):Promise<boolean> {
       const active = await client.query(`
         SELECT 1 FROM measurement_definition_heads
         WHERE measurement_key=$1 AND active_calculation_id=$2 FOR SHARE`,
@@ -105,11 +104,27 @@ export async function syncNoveltyFacts(limit = 100): Promise<number> {
       await applyNoveltyRow(client, row, dirtyBuckets);
       await dirtyBuckets.flush(client);
       return true;
-    });
+}
 
-    if (applied) processed += 1;
+export async function syncNoveltyFacts(limit = 100): Promise<number> {
+  const rows=await selectLegacyNoveltyRows(pool,limit);
+  let processed=0;
+  for(const row of rows){
+    if (!row.measurement_key || !row.calculation_id) continue;
+    if(await withTransaction(client=>applyLegacyNoveltyIfCurrent(client,row)))processed+=1;
   }
+  return processed;
+}
 
+/** Isolated acceptance only: identical legacy selector and row mutation under a caller savepoint. */
+export async function syncNoveltyFactsAcceptanceTransaction(client:PoolClient,limit:number):Promise<number> {
+  if(process.env.NODE3_ACCEPTANCE_CONFIRMED!=="true")throw new Error("Explicit NODE3 acceptance confirmation required");
+  const rows=await selectLegacyNoveltyRows(client,limit);
+  let processed=0;
+  for(const row of rows){
+    if (!row.measurement_key || !row.calculation_id) continue;
+    if(await applyLegacyNoveltyIfCurrent(client,row))processed+=1;
+  }
   return processed;
 }
 

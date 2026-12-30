@@ -1,3 +1,4 @@
+import type { PoolClient } from "pg";
 import { withTransaction } from "../../db/pool.js";
 import { observeCommittedQueueTransition } from "../../runtime/worker-telemetry.js";
 import type { ProjectionInsertExecutor } from "./candidate-sql.js";
@@ -31,11 +32,10 @@ export async function enqueueCanonicalIdentities(query: ProjectionInsertExecutor
   return result.rowCount ?? 0;
 }
 
-export async function drainCanonicalOutbox(limit = MAX_CANONICAL_ENQUEUE_IDS): Promise<number> {
+export async function drainCanonicalOutboxTransaction(client: Pick<PoolClient, "query">, limit: number): Promise<{processed:number;enqueued:number}> {
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_CANONICAL_ENQUEUE_IDS) {
     throw new Error("Invalid canonical outbox limit");
   }
-  const result = await withTransaction(async (client) => {
     const pending = await client.query<{ canonical_record_id: string }>(
       `SELECT canonical_record_id FROM canonical_measurement_outbox
        WHERE processed_at IS NULL
@@ -49,7 +49,10 @@ export async function drainCanonicalOutbox(limit = MAX_CANONICAL_ENQUEUE_IDS): P
        WHERE canonical_record_id=ANY($1::uuid[]) AND processed_at IS NULL`, [ids]);
     if (acknowledged.rowCount !== ids.length) throw new Error("Canonical outbox acknowledgement mismatch");
     return { processed: ids.length, enqueued };
-  });
+}
+
+export async function drainCanonicalOutbox(limit = MAX_CANONICAL_ENQUEUE_IDS): Promise<number> {
+  const result = await withTransaction(client => drainCanonicalOutboxTransaction(client,limit));
   observeCommittedQueueTransition("committedEnqueued", result.enqueued);
   return result.processed;
 }

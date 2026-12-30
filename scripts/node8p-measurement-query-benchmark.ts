@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { testMeasurementBacklogMatrix } from "./node8p-backlog-matrix.js";
 import { Client } from "pg";
 import { indexFixtureEnabled } from "./lib/node8p-index-catalog.js";
 import { benchmarkIndexScenario, benchmarkIndexWrites } from "./lib/node8p-index-benchmark.js";
@@ -218,6 +219,8 @@ try {
     await client.query("SET LOCAL lock_timeout = '1s'");
     phase = "fixture-setup";
     await createFixture();
+    phase = "backlog-matrix";
+    await testMeasurementBacklogMatrix(client,N);
     const results = [await scenario("all-jobs-present", true)];
     if (runIndexTrials) await benchmarkIndexScenario(client, "measurement", "all-jobs-present");
     for (const r of results[0]?.results ?? []) assert.ok(r.parity.every((p) => p.count === 0));

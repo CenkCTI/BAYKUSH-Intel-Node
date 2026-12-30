@@ -32,7 +32,7 @@ export async function enqueueRawIdentities(query: ProjectionInsertExecutor, ids:
   return result.rowCount ?? 0;
 }
 
-export async function drainRawOutboxTransaction(client: PoolClient, limit: number): Promise<{processed:number;enqueued:number}> {
+export async function drainRawOutboxTransaction(client: Pick<PoolClient, "query">, limit: number): Promise<{processed:number;enqueued:number}> {
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_RAW_ENQUEUE_IDS) {
     throw new Error("Invalid raw outbox limit");
   }
