@@ -73,6 +73,10 @@ jobs:
           NODE8P_SQL_FIXTURE_CONFIRMED: "true"
           NODE8P_SQL_INDEX_FIXTURE_CONFIRMED: "true"
         run: npx tsx scripts/node8p-measurement-query-benchmark.ts fixture
+      - name: NODE-8P novelty selection microbenchmark
+        env:
+          NODE8P_SQL_FIXTURE_CONFIRMED: "true"
+        run: npx tsx scripts/node8p-novelty-query-benchmark.ts
       - name: NODE-8G operations health acceptance
         run: npm run test:node8g
       - name: NODE-8H deterministic release and rollback acceptance
