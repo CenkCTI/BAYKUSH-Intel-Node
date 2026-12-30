@@ -284,6 +284,41 @@ async function run(): Promise<void> {
     }
     console.log("NODE8P_NOVELTY_RUNTIME "+JSON.stringify({batch:1,scope:"migrated-schema-savepoint",samples:noveltyRuntimeSamples}));
     checks.push({check:"novelty-runtime-timing-receipt-input-ack",accepted:true});
+    // Batch scaling uses real migrated tables and the actual consumer, not a mock selector.
+    await client.query("ROLLBACK TO SAVEPOINT node8p_novelty_fact_drain");
+    await client.query("SAVEPOINT node8p_novelty_scaling");
+    await client.query("UPDATE entity_novelty_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE processed_at IS NULL");
+    const scaling = await client.query<{id:string}>(`
+      INSERT INTO entity_history_revisions(entity_key,entity_type,revision_number,first_seen_time,last_seen_time,
+        first_source_definition_id,last_source_definition_id,observation_count,source_count,revision_acquisition_basis,input_fingerprint)
+      SELECT 'node8p-scaling-'||n||'.invalid','DOMAIN',1,now(),now(),$1,$1,1,1,'LIVE_INCREMENTAL',repeat('f',64)
+      FROM generate_series(1,100) n RETURNING id`,[ns]);
+    const scalingIds=scaling.rows.map(row=>row.id);
+    assert.equal(scalingIds.length,100);
+    await client.query(`INSERT INTO entity_history_heads(entity_key,entity_type,current_revision_id,first_seen_time,first_seen_date,last_seen_time,last_seen_date,first_source_definition_id,last_source_definition_id,observation_count,source_count,revision_acquisition_basis)
+      SELECT entity_key,entity_type,id,first_seen_time,first_seen_date,last_seen_time,last_seen_date,first_source_definition_id,last_source_definition_id,observation_count,source_count,revision_acquisition_basis FROM entity_history_revisions WHERE id=ANY($1::uuid[])`,[scalingIds]);
+    for (const batch of [1,10,25,50,100]) {
+      const ids=scalingIds.slice(0,batch);
+      const samples:number[]=[];
+      await client.query("SAVEPOINT node8p_scaling_batch");
+      for(let round=0;round<5;round++){
+        await client.query("ROLLBACK TO SAVEPOINT node8p_scaling_batch");
+        await client.query("INSERT INTO entity_novelty_outbox(entity_history_revision_id) SELECT unnest($1::uuid[])",[ids]);
+        const start=performance.now();
+        assert.equal(await drainNoveltyOutboxTransaction(client,batch),batch);
+        samples.push(performance.now()-start);
+        assert.equal((await client.query("SELECT 1 FROM entity_history_measurement_receipts WHERE entity_history_revision_id=ANY($1::uuid[]) AND measurement_calculation_id=$2",[ids,nc])).rowCount,batch);
+        assert.equal((await client.query("SELECT 1 FROM measurement_fact_inputs WHERE entity_history_revision_id=ANY($1::uuid[])",[ids])).rowCount,batch);
+        assert.equal((await client.query("SELECT 1 FROM entity_novelty_outbox WHERE entity_history_revision_id=ANY($1::uuid[]) AND processed_at IS NOT NULL",[ids])).rowCount,batch);
+        assert.equal(await drainNoveltyOutboxTransaction(client,batch),0);
+      }
+      console.log("NODE8P_NOVELTY_SCALING "+JSON.stringify({batch,scope:"migrated-schema-savepoint",samples}));
+      await client.query("ROLLBACK TO SAVEPOINT node8p_scaling_batch");
+      await client.query("RELEASE SAVEPOINT node8p_scaling_batch");
+    }
+    await client.query("ROLLBACK TO SAVEPOINT node8p_novelty_scaling");
+    await client.query("RELEASE SAVEPOINT node8p_novelty_scaling");
+    checks.push({check:"novelty-runtime-batch-scaling",accepted:true});
     // Reuse the deterministic history fixture; isolate cursor selection in this rolled-back transaction.
     await client.query("ROLLBACK TO SAVEPOINT node8p_novelty_fact_drain");
     await client.query("UPDATE novelty_calculation_reconciliation SET state='COMPLETE',completed_at=now()");
