@@ -257,6 +257,27 @@ async function run(): Promise<void> {
     assert.equal((await inputCount()).rowCount,1);
     assert.equal(await reconcileNoveltyCalculationTransaction(client,100),0);
     checks.push({check:"novelty-reconciliation-cursor-rollback-replay-completion",accepted:true});
+    // A new eligible revision appears behind a completed historical cursor.
+    const late = await client.query<{id:string}>(`
+      INSERT INTO entity_history_revisions(entity_key,entity_type,revision_number,first_seen_time,last_seen_time,
+        first_source_definition_id,last_source_definition_id,observation_count,source_count,revision_acquisition_basis,input_fingerprint)
+      VALUES ('!node8p-late-novelty.invalid','DOMAIN',1,now(),now(),$1,$1,1,1,'LIVE_INCREMENTAL',repeat('e',64)) RETURNING id`,[ns]);
+    const lateId=late.rows[0]?.id;
+    assert.ok(lateId);
+    await client.query(`INSERT INTO entity_history_heads(entity_key,entity_type,current_revision_id,first_seen_time,first_seen_date,last_seen_time,last_seen_date,first_source_definition_id,last_source_definition_id,observation_count,source_count,revision_acquisition_basis)
+      SELECT entity_key,entity_type,id,first_seen_time,first_seen_date,last_seen_time,last_seen_date,first_source_definition_id,last_source_definition_id,observation_count,source_count,revision_acquisition_basis FROM entity_history_revisions WHERE id=$1`,[lateId]);
+    const behind=await client.query(`SELECT 1 FROM entity_history_heads h JOIN novelty_calculation_reconciliation c ON c.measurement_calculation_id=$2
+      WHERE h.current_revision_id=$1 AND (h.entity_type::text,h.entity_key)<(c.cursor_entity_type,c.cursor_entity_key)`,[lateId,nc]);
+    assert.equal(behind.rowCount,1);
+    await client.query("UPDATE entity_novelty_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE processed_at IS NULL");
+    await client.query("INSERT INTO entity_novelty_outbox(entity_history_revision_id) VALUES ($1)",[lateId]);
+    const completed=await cursor();
+    assert.equal(await reconcileNoveltyCalculationTransaction(client,100),0);
+    assert.equal(await drainNoveltyOutboxTransaction(client,1),1);
+    assert.equal((await client.query("SELECT 1 FROM entity_history_measurement_receipts WHERE entity_history_revision_id=$1 AND measurement_calculation_id=$2",[lateId,nc])).rowCount,1);
+    assert.deepEqual(await cursor(),completed);
+    checks.push({check:"novelty-late-revision-behind-completed-cursor",accepted:true});
+
     await client.query("ROLLBACK TO SAVEPOINT node8p_novelty_fact");
     await client.query("RELEASE SAVEPOINT node8p_novelty_fact");
     checks.push({check:"novelty-fact-input-receipt-ack-rollback",accepted:true});
