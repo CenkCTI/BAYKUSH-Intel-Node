@@ -31,6 +31,16 @@ async function drainTicks(limit: number, tick: () => Promise<boolean>): Promise<
   return processed;
 }
 
+async function incrementalStage(stage: "canonicalOutbox" | "rawOutbox" | "coverageOutbox" | "noveltyOutbox" | "noveltyReconciliation", work: () => Promise<number>): Promise<number> {
+  if (stopping) return 0;
+  try {
+    return await telemetry.measure(stage, work);
+  } catch (error) {
+    console.error("incremental measurement stage failed", stage, error);
+    return 0;
+  }
+}
+
 async function measurementLoop(): Promise<void> {
   await syncMeasurementRegistry();
   while (!stopping) {
@@ -39,9 +49,9 @@ async function measurementLoop(): Promise<void> {
       continue;
     }
     try {
-      const drainedCanonical = await drainCanonicalOutbox(Math.min(measurementConfig.discoveryBatch, MAX_CANONICAL_ENQUEUE_IDS));
-      const drainedRaw = await drainRawOutbox(Math.min(measurementConfig.discoveryBatch, MAX_RAW_ENQUEUE_IDS));
-      const drainedCoverage = await drainCoverageOutbox(Math.min(measurementConfig.discoveryBatch, MAX_COVERAGE_OUTBOX_BATCH));
+      const drainedCanonical = await incrementalStage("canonicalOutbox", () => drainCanonicalOutbox(Math.min(measurementConfig.discoveryBatch, MAX_CANONICAL_ENQUEUE_IDS)));
+      const drainedRaw = await incrementalStage("rawOutbox", () => drainRawOutbox(Math.min(measurementConfig.discoveryBatch, MAX_RAW_ENQUEUE_IDS)));
+      const drainedCoverage = await incrementalStage("coverageOutbox", () => drainCoverageOutbox(Math.min(measurementConfig.discoveryBatch, MAX_COVERAGE_OUTBOX_BATCH)));
       const discoveredCoverageJobs = await telemetry.measure("discoverCoverageJobs", () => discoverCoverageJobs(measurementConfig.discoveryBatch));
       const discoveredProjectionJobs = await telemetry.measure("discoverProjectionJobs", () => discoverProjectionJobs(measurementConfig.discoveryBatch));
       const discoveredCoverageBuckets = await telemetry.measure("discoverCoverageBuckets", () => discoverCoverageBuckets(new Date(), measurementConfig.discoveryBatch));
@@ -51,12 +61,8 @@ async function measurementLoop(): Promise<void> {
       let incrementalNovelty = 0;
       if (process.env.NODE8P_NOVELTY_INCREMENTAL_ENABLED === "true") {
         const batch = Math.min(measurementConfig.noveltyBatch, 100);
-        try {
-          incrementalNovelty += await telemetry.measure("novelty", () => withTransaction(client => drainNoveltyOutboxTransaction(client, batch)));
-          incrementalNovelty += await telemetry.measure("novelty", () => withTransaction(client => reconcileNoveltyCalculationTransaction(client, batch)));
-        } catch (error) {
-          console.error("incremental novelty stage failed; retaining legacy path", error);
-        }
+        incrementalNovelty += await incrementalStage("noveltyOutbox", () => withTransaction(client => drainNoveltyOutboxTransaction(client, batch)));
+        incrementalNovelty += await incrementalStage("noveltyReconciliation", () => withTransaction(client => reconcileNoveltyCalculationTransaction(client, batch)));
       }
       const novelty = await telemetry.measure("novelty", () => syncNoveltyFacts(measurementConfig.noveltyBatch));
       const routing = await telemetry.measure("routing", () => drainTicks(measurementConfig.aggregationBatch, () => routingMeasurementTick()));
