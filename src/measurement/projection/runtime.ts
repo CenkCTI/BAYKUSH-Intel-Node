@@ -96,9 +96,12 @@ export async function discoverProjectionJobs(limit = 500, variant: ProjectionVar
 const projectionSourceKeys = [...measurementSourceProjectors.keys()];
 let projectionSourceCursor = 0;
 
+// Staged single-dispatcher replay: UUID discovery order is not revision order.
+export type ProjectionDispatchOrder = "legacy" | "replay-chronological";
 async function claimProjectionJobForSource(
   workerId: string,
   sourceKey: string,
+  order: ProjectionDispatchOrder,
 ): Promise<ClaimedProjectionJob | null> {
   return withTransaction(async (client) => {
     const selected = await client.query<{
@@ -120,13 +123,17 @@ async function claimProjectionJobForSource(
        JOIN measurement_calculation_versions calculation ON calculation.id=job.measurement_calculation_id
        JOIN measurement_definitions definition ON definition.id=calculation.measurement_definition_id
        JOIN source_definitions source ON source.id=job.source_definition_id
+       ${order==="replay-chronological" ? `LEFT JOIN canonical_evidence_records replay_canonical ON replay_canonical.id=job.canonical_record_id
+       LEFT JOIN raw_source_records replay_raw ON replay_raw.id=COALESCE(job.raw_record_id,replay_canonical.raw_record_id)` : ""}
        WHERE source.source_key=$1
          AND source.enabled = true
          AND (
            (job.state='QUEUED' AND job.available_at<=now())
            OR (job.state='RUNNING' AND job.lease_expires_at<now())
          )
-       ORDER BY job.created_at
+       ORDER BY ${order==="replay-chronological"
+         ? "CASE job.target_kind WHEN 'CANONICAL_RECORD' THEN 0 ELSE 1 END,COALESCE(replay_canonical.created_at,replay_raw.created_at),definition.measurement_key,replay_raw.created_at,replay_raw.id,job.id"
+         : "job.created_at"}
        FOR UPDATE OF job SKIP LOCKED
        LIMIT 1`,
       [sourceKey],
@@ -160,7 +167,7 @@ async function claimProjectionJobForSource(
   });
 }
 
-async function claimProjectionJob(workerId: string): Promise<ClaimedProjectionJob | null> {
+async function claimProjectionJob(workerId: string,order:ProjectionDispatchOrder): Promise<ClaimedProjectionJob | null> {
   if (projectionSourceKeys.length === 0) return null;
 
   for (let offset = 0; offset < projectionSourceKeys.length; offset += 1) {
@@ -168,7 +175,7 @@ async function claimProjectionJob(workerId: string): Promise<ClaimedProjectionJo
     const sourceKey = projectionSourceKeys[index];
     if (!sourceKey) continue;
 
-    const job = await claimProjectionJobForSource(workerId, sourceKey);
+    const job = await claimProjectionJobForSource(workerId, sourceKey,order);
     if (!job) continue;
 
     projectionSourceCursor = (index + 1) % projectionSourceKeys.length;
@@ -606,8 +613,9 @@ async function persistFailure(
   });
 }
 
-export async function projectionTick(workerId: string): Promise<boolean> {
-  const job = await claimProjectionJob(workerId);
+export async function projectionTick(workerId: string,order:ProjectionDispatchOrder="legacy"): Promise<boolean> {
+  if(order!=="legacy"&&order!=="replay-chronological")throw new Error("Invalid projection dispatch order");
+  const job = await claimProjectionJob(workerId,order);
   if (!job) return false;
   observeCommittedClaim(job.attemptCount);
 

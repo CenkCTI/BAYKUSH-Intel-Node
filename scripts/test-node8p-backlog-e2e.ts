@@ -64,7 +64,7 @@ async function worker(mode:Mode):Promise<void>{
     const discoveryMs=performance.now()-started;
     assert.equal(await discoverProjectionJobs(1),0,"Residual projection input");
     assert.equal(await discoverCoverageJobs(1),0,"Residual coverage input");
-    const projected=await drained("projection",async()=>Number(await projectionTick("node8p-4d")));
+    const projected=await drained("projection",async()=>Number(await projectionTick("node8p-4d",mode==="replay"?"replay-chronological":"legacy")));
     const coverage=await drained("coverage",async()=>Number(await reconcileCoverageJobTick("node8p-4d")));
     let novelty=0;
     if(mode!=="legacy"){
