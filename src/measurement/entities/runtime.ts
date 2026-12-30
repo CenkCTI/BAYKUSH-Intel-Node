@@ -221,6 +221,13 @@ async function recomputeEntityHistory(input: {
     ],
   );
 
+  // Publish only newly appended history revisions, in the caller's transaction.
+  await input.client.query(
+    `INSERT INTO entity_novelty_outbox(entity_history_revision_id)
+     VALUES ($1) ON CONFLICT DO NOTHING`,
+    [historyId],
+  );
+
   return {
     entityKey: input.entityKey,
     entityType: input.entityType,
