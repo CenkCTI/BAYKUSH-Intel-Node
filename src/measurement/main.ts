@@ -53,7 +53,7 @@ async function measurementLoop(): Promise<void> {
       const projected = await telemetry.measure("projection", () => drainTicks(measurementConfig.projectionBatch, () => projectionTick(config.instanceId)));
       // Explicit opt-in; legacy discovery remains authoritative during acceptance.
       let incrementalNovelty = 0;
-      if (process.env.NODE8P_NOVELTY_INCREMENTAL_ENABLED === "true") {
+      if (measurementConfig.incrementalNoveltyEnabled) {
         const batch = Math.min(measurementConfig.noveltyBatch, 100);
         incrementalNovelty += await incrementalStage("noveltyOutbox", () => withTransaction(client => drainNoveltyOutboxTransaction(client, batch)));
         incrementalNovelty += await incrementalStage("noveltyReconciliation", () => withTransaction(client => reconcileNoveltyCalculationTransaction(client, batch)));
