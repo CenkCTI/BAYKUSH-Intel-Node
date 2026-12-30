@@ -10,7 +10,7 @@ export const INCREMENTAL_RAW_INSERT = `INSERT INTO measurement_projection_jobs(
 )
 SELECT heads.active_calculation_id,'RAW_RECORD',raw.id,
   raw.source_definition_id,calculation.projector_key,'QUEUED'
-FROM raw_evidence_records raw
+FROM raw_source_records raw
 JOIN source_definitions source ON source.id=raw.source_definition_id
 CROSS JOIN measurement_definition_heads heads
 JOIN measurement_definitions definition ON definition.id=heads.active_definition_id
