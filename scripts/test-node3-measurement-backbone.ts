@@ -268,6 +268,22 @@ async function run(): Promise<void> {
     assert.equal(await drainNoveltyOutboxTransaction(client,1),1);
     assert.equal(await drainNoveltyOutboxTransaction(client,1),0);
     assert.equal((await receiptCount()).rowCount,1);
+    // Measure the actual consumer against migrated tables, restoring identical inputs each round.
+    const noveltyRuntimeSamples: {pendingMs:number; emptyMs:number}[] = [];
+    for (let round=0; round<5; round++) {
+      await client.query("ROLLBACK TO SAVEPOINT node8p_novelty_fact_drain");
+      const start=performance.now();
+      assert.equal(await drainNoveltyOutboxTransaction(client,1),1);
+      const pendingMs=performance.now()-start;
+      assert.equal((await receiptCount()).rowCount,1);
+      assert.equal((await inputCount()).rowCount,1);
+      assert.equal((await client.query("SELECT 1 FROM entity_novelty_outbox WHERE entity_history_revision_id=$1 AND processed_at IS NOT NULL",[nid])).rowCount,1);
+      const emptyStart=performance.now();
+      assert.equal(await drainNoveltyOutboxTransaction(client,1),0);
+      noveltyRuntimeSamples.push({pendingMs,emptyMs:performance.now()-emptyStart});
+    }
+    console.log("NODE8P_NOVELTY_RUNTIME "+JSON.stringify({batch:1,scope:"migrated-schema-savepoint",samples:noveltyRuntimeSamples}));
+    checks.push({check:"novelty-runtime-timing-receipt-input-ack",accepted:true});
     // Reuse the deterministic history fixture; isolate cursor selection in this rolled-back transaction.
     await client.query("ROLLBACK TO SAVEPOINT node8p_novelty_fact_drain");
     await client.query("UPDATE novelty_calculation_reconciliation SET state='COMPLETE',completed_at=now()");
