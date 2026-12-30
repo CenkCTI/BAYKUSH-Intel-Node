@@ -1,0 +1,12 @@
+# NODE-8P.4C.5A — Proposed schema contracts
+
+Design only; no migration or runtime activation.
+
+## Revision handoff
+Proposed entity_novelty_outbox: entity_history_revision_id UUID primary key referencing immutable entity_history_revisions(id), created_at timestamptz not null default now(), processed_at nullable timestamptz with ordering check. Pending partial index (created_at, entity_history_revision_id). No cascade or historical deletion. Producer in same transaction as history-head upsert; do not emit on unchanged fingerprint. Retraction remains existing synchronous path. Consumer checks current head and active calculation, exact ThreatFox/MalwareBazaar eligibility, existing receipt identity. Stale revision can be acknowledged only after confirming it is no longer current under agreed locking protocol. Missing calculation must defer or be covered by durable activation reconciliation; no silent loss.
+
+## Calculation reconciliation
+Proposed novelty_calculation_reconciliation keyed by measurement_calculation_id FK to immutable calculation version; state PENDING/RUNNING/COMPLETE, cursor entity_type/entity_key (paired nullable fields), updated_at, completed_at, activation_generation. Generation changes only on actual activation change, including reactivation of old calculation; unchanged registry startup does not reset progress. Use stable ordered entity identity keyset, bounded batches, not OFFSET. Capture activation and cursor initialization atomically with registry head change. Cursor advance and durable work completion in same transaction; if deferred, retain durable work identity. Concurrent new/changed heads behind cursor covered by revision outbox, including activation race; prove via locking or reconciliation barrier before cutover. No assumption that cursor alone guarantees completeness.
+
+## Security and correctness gates
+Preserve receipt (entity_history_revision_id,measurement_calculation_id), fact input provenance, first seen precision, retraction behavior and immutable revisions. Revalidate current head and active calculation before fact writes; define consistent lock order with producers and registry; do not resurrect retracted facts. Projection-only access proposed, actual grants and schema types must be verified before SQL. No broad grants, public API changes, historical backfill or legacy removal. Test missing calculation, activation/re-activation, unchanged registry sync, concurrent head change/deletion, replay, rollback, cursor boundaries, exact eligibility and parity. Production benchmark remains pending.
