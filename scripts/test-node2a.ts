@@ -16,6 +16,9 @@ async function resetSource(): Promise<string> {
   );
   const sourceDefinitionId = source.rows[0]?.id;
   assert.ok(sourceDefinitionId);
+  // Reset only the existing synthetic acceptance fixture, including dependent outbox rows.
+  await pool.query("DELETE FROM raw_measurement_outbox WHERE raw_record_id IN (SELECT id FROM raw_source_records WHERE source_definition_id=$1)", [sourceDefinitionId]);
+  await pool.query("DELETE FROM canonical_measurement_outbox WHERE canonical_record_id IN (SELECT id FROM canonical_evidence_records WHERE source_definition_id=$1)", [sourceDefinitionId]);
   await pool.query("DELETE FROM canonical_evidence_records WHERE source_definition_id = $1", [sourceDefinitionId]);
   await pool.query("DELETE FROM normalization_jobs WHERE source_definition_id = $1", [sourceDefinitionId]);
   await pool.query("DELETE FROM raw_source_records WHERE source_definition_id = $1", [sourceDefinitionId]);
@@ -67,6 +70,12 @@ async function main(): Promise<void> {
   );
   assert.equal(queued.rows[0]?.count, 25, "each inserted raw record must enqueue normalization exactly once");
 
+  const rawEvents = await pool.query<{raw_record_id:string}>(
+    "SELECT o.raw_record_id FROM raw_measurement_outbox o JOIN raw_source_records r ON r.id=o.raw_record_id WHERE r.source_definition_id=$1 AND o.processed_at IS NULL", [sourceDefinitionId]);
+  assert.equal(rawEvents.rowCount,25,"every new raw identity must publish an event");
+  const rawIds = rawEvents.rows.map(row => row.raw_record_id);
+  const rawReplay = await pool.query("INSERT INTO raw_measurement_outbox(raw_record_id) SELECT unnest($1::uuid[]) ON CONFLICT DO NOTHING",[rawIds]);
+  assert.equal(rawReplay.rowCount,0);
   for (let index = 0; index < 25; index += 1) {
     assert.equal(await normalizerTick(`node2a-normalizer-${index}`), true);
   }
@@ -101,9 +110,9 @@ async function main(): Promise<void> {
     await a.query("UPDATE canonical_measurement_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE canonical_record_id=ANY($1::uuid[])", [first.rows.map(row => row.canonical_record_id)]);
     await a.query("ROLLBACK");
     await b.query("ROLLBACK");
-    const pending = await pool.query("SELECT canonical_record_id FROM canonical_measurement_outbox WHERE canonical_record_id=ANY($1::uuid[]) AND processed_at IS NULL", [ids]);
+    const pending = await a.query("SELECT canonical_record_id FROM canonical_measurement_outbox WHERE canonical_record_id=ANY($1::uuid[]) AND processed_at IS NULL", [ids]);
     assert.equal(pending.rowCount, 25, "rollback must preserve pending events");
-    const replay = await pool.query("INSERT INTO canonical_measurement_outbox(canonical_record_id) SELECT unnest($1::uuid[]) ON CONFLICT DO NOTHING", [ids]);
+    const replay = await a.query("INSERT INTO canonical_measurement_outbox(canonical_record_id) SELECT unnest($1::uuid[]) ON CONFLICT DO NOTHING", [ids]);
     assert.equal(replay.rowCount, 0, "duplicate events must be idempotent");
   } finally {
     await a.query("ROLLBACK").catch(() => undefined);
