@@ -112,6 +112,50 @@ async function run(): Promise<void> {
     contender.release();
   }
 
+  // Actual concurrent consumers: hold unrelated pending events out of both claim sets.
+  // Committed synthetic obsolete revisions remain as acknowledged fixtures in the disposable CI database.
+  const guard = await pool.connect();
+  const workerA = await pool.connect();
+  const workerB = await pool.connect();
+  try {
+    await guard.query("BEGIN");
+    await guard.query("SET LOCAL statement_timeout='30s'");
+    await guard.query("SELECT entity_history_revision_id FROM entity_novelty_outbox WHERE processed_at IS NULL FOR UPDATE");
+    await workerA.query("BEGIN");
+    const fixtures=await workerA.query<{id:string}>(`
+      INSERT INTO entity_history_revisions(entity_key,entity_type,revision_number,first_seen_time,last_seen_time,
+        first_source_definition_id,last_source_definition_id,observation_count,source_count,revision_acquisition_basis,input_fingerprint)
+      SELECT 'node8p-concurrent-'||gen_random_uuid()::text||'.invalid','DOMAIN',1,now(),now(),$1,$1,1,1,'LIVE_INCREMENTAL',repeat('c',64)
+      FROM generate_series(1,2) RETURNING id`,[sourceDefinitionId]);
+    const fixtureIds=fixtures.rows.map(row=>row.id);
+    assert.equal(fixtureIds.length,2);
+    await workerA.query("INSERT INTO entity_novelty_outbox(entity_history_revision_id) SELECT unnest($1::uuid[])",[fixtureIds]);
+    await workerA.query("COMMIT");
+    await workerA.query("BEGIN");
+    await workerB.query("BEGIN");
+    for(const worker of [workerA,workerB]){
+      await worker.query("SET LOCAL statement_timeout='10s'");
+      await worker.query("SET LOCAL lock_timeout='2s'");
+    }
+    const start=performance.now();
+    const counts=await Promise.allSettled([drainNoveltyOutboxTransaction(workerA,1),drainNoveltyOutboxTransaction(workerB,1)]);
+    assert.deepEqual(counts,[{status:"fulfilled",value:1},{status:"fulfilled",value:1}]);
+    // Both transactions must finish their work before either commits.
+    await Promise.all([workerA.query("COMMIT"),workerB.query("COMMIT")]);
+    const elapsedMs=performance.now()-start;
+    assert.equal((await workerA.query("SELECT 1 FROM entity_novelty_outbox WHERE entity_history_revision_id=ANY($1::uuid[]) AND processed_at IS NOT NULL",[fixtureIds])).rowCount,2);
+    assert.equal((await workerA.query("SELECT 1 FROM entity_history_measurement_receipts WHERE entity_history_revision_id=ANY($1::uuid[])",[fixtureIds])).rowCount,0);
+    await workerA.query("BEGIN");
+    assert.equal(await drainNoveltyOutboxTransaction(workerA,1),0);
+    await workerA.query("ROLLBACK");
+    console.log("NODE8P_NOVELTY_CONCURRENT "+JSON.stringify({workers:2,batch:1,processed:2,elapsedMs,scope:"obsolete-events-commit"}));
+  } finally {
+    for(const connection of [workerA,workerB,guard]){
+      await connection.query("ROLLBACK").catch(()=>{});
+      connection.release();
+    }
+  }
+
   const client = await pool.connect();
   const checks: CheckResult[] = [];
   try {
