@@ -78,7 +78,8 @@
     "node8p:storage-report": "tsx scripts/node8p-storage-report.ts",
     "test:node8p-storage": "tsx scripts/node8p-storage-report.ts",
     "node8p:resource-report": "tsx scripts/node8p-resource-report.ts",
-    "node8p:api-report": "tsx scripts/node8p-api-performance-report.ts"
+    "node8p:api-report": "tsx scripts/node8p-api-performance-report.ts",
+    "node8p:release-preflight": "node scripts/node8p-release-preflight.mjs"
   },
   "dependencies": {
     "csv-parse": "^7.0.1",
