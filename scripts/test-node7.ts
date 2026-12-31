@@ -313,7 +313,7 @@ async function compositionIncrementalAcceptance(source:SourceRow):Promise<void>{
       FROM discovery_finding_heads head
       JOIN discovery_finding_revisions revision ON revision.id=head.current_revision_id
       JOIN discovery_finding_inputs input ON input.finding_revision_id=revision.id
-      WHERE head.entity_key=$1 AND head.finding_type='COMPOSITION_EXPANSION' AND revision.current_activity_bucket_revision_id IS NOT NULL
+      WHERE head.entity_key=$1 AND head.finding_type='COMPOSITION_EXPANSION' AND input.current_activity_bucket_revision_id IS NOT NULL
       ORDER BY revision.window_start DESC LIMIT 10`,[entityKey])).rows;
     assert.ok(predecessor.some(row=>row.previous_activity_bucket_revision_id!==null),"composition predecessor was not resolved");
     let reconciliation=await reconcileCompositionTransaction(c,1);
