@@ -419,7 +419,7 @@ async function activityIncrementalAcceptance(source:SourceRow):Promise<void>{
     assert.deepEqual(await snapshot(),expected);
     console.log("NODE8P_ACTIVITY_WORKER_PARITY "+JSON.stringify({jobs:3,legacyMs,incrementalMs:performance.now()-incrementalStart,scope:"migrated-schema-savepoint"}));
     const convergenceIds=(await c.query<{id:string}>(`SELECT h.current_revision_id AS id FROM entity_activity_bucket_heads h
-      WHERE h.entity_key IN ('CVE-2099-7091','CVE-2099-7092')`).rows.map(row=>row.id);
+      WHERE h.entity_key IN ('CVE-2099-7091','CVE-2099-7092')`)).rows.map(row=>row.id);
     await c.query("UPDATE entity_convergence_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE processed_at IS NULL AND NOT(entity_activity_revision_id=ANY($1::uuid[]))",[convergenceIds]);
     assert.equal(await count("SELECT count(*)::int AS n FROM entity_convergence_outbox WHERE entity_activity_revision_id=ANY($1::uuid[]) AND processed_at IS NULL",[convergenceIds]),3);
     const convergencePrivileges=(await c.query(`SELECT has_table_privilege('baykush_projection','entity_convergence_outbox','SELECT') AS read,
