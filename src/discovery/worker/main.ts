@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { startHeartbeatLoop } from "../../runtime/heartbeat.js";
 import { WorkerTelemetry } from "../../runtime/worker-telemetry.js";
+import { pool } from "../../db/pool.js";
+import { observeHandledWorkerError } from "../../runtime/worker-telemetry.js";
 import { processNode7ActivityBatch } from "../activity.js";
 import { processNode7ConvergenceBatch } from "../convergence.js";
 import { processNode7DiscoveryBatch } from "../discovery.js";
@@ -19,34 +21,49 @@ const idleDelayMs = 2_000;
 const activeDelayMs = 250;
 const telemetry = new WorkerTelemetry("DISCOVERY_WORKER");
 const stopHeartbeat = startHeartbeatLoop("DISCOVERY_WORKER", () => ({ workerId, performance: telemetry.snapshot() }));
+let stopping=false;
+let loopPromise:Promise<void>|null=null;
 
 async function sleep(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
-
-async function main(): Promise<void> {
-  while (true) {
-    const activity = await telemetry.measure("activity", () => processNode7ActivityBatch({ workerId, queueLimit: 500, processLimit: 100, incremental:activityFlag==="true" }));
-    const convergence = await telemetry.measure("convergence", () => processNode7ConvergenceBatch({ workerId, queueLimit: 500, processLimit: 100, incremental:convergenceFlag==="true" }));
-    const discovery = await telemetry.measure("discovery", () => processNode7DiscoveryBatch({ workerId, queueLimit: 500, processLimit: 100, incremental:discoveryFlag==="true" }));
-    const geography = await telemetry.measure("geography", () => processNode7GeographyBatch({ workerId, queueLimit: 250, processLimit: 25, incremental:geographyFlag==="true" }));
-    const active = activity.queued > 0 || activity.processed > 0
-      || convergence.queued > 0 || convergence.processed > 0
-      || discovery.queued > 0 || discovery.processed > 0
-      || geography.queued > 0 || geography.processed > 0;
-    await sleep(active ? activeDelayMs : idleDelayMs);
+type BatchResult={queued:number;processed:number};
+async function safeStage(name:string,work:()=>Promise<BatchResult>):Promise<BatchResult>{
+  try{return await telemetry.measure(name,work);}
+  catch(error){
+    observeHandledWorkerError(error);
+    console.error(`NODE-7 discovery stage ${name} failed; isolating the stage`,error);
+    return{queued:0,processed:0};
   }
 }
-
-function shutdown(): void {
+async function main(): Promise<void> {
+  while (!stopping) {
+    const activity=await safeStage("activity",()=>processNode7ActivityBatch({workerId,queueLimit:500,processLimit:100,incremental:activityFlag==="true"}));
+    const convergence=await safeStage("convergence",()=>processNode7ConvergenceBatch({workerId,queueLimit:500,processLimit:100,incremental:convergenceFlag==="true"}));
+    const discovery=await safeStage("discovery",()=>processNode7DiscoveryBatch({workerId,queueLimit:500,processLimit:100,incremental:discoveryFlag==="true"}));
+    const geography=await safeStage("geography",()=>processNode7GeographyBatch({workerId,queueLimit:250,processLimit:25,incremental:geographyFlag==="true"}));
+    if(stopping)break;
+    const active=activity.queued>0||activity.processed>0||convergence.queued>0||convergence.processed>0
+      ||discovery.queued>0||discovery.processed>0||geography.queued>0||geography.processed>0;
+    await sleep(active?activeDelayMs:idleDelayMs);
+  }
+}
+async function shutdown(signal:string):Promise<void>{
+  if(stopping)return;
+  console.log(`NODE-7 discovery received ${signal}; draining current batch`);
+  stopping=true;
   stopHeartbeat();
+  if(loopPromise)await Promise.race([loopPromise.catch(()=>{}),sleep(30_000)]);
+  await pool.end();
   process.exit(0);
 }
-process.once("SIGINT", shutdown);
-process.once("SIGTERM", shutdown);
-
-main().catch((error) => {
+process.once("SIGINT",()=>{void shutdown("SIGINT");});
+process.once("SIGTERM",()=>{void shutdown("SIGTERM");});
+loopPromise=main();
+loopPromise.catch(async(error)=>{
+  observeHandledWorkerError(error);
   stopHeartbeat();
-  console.error("NODE-7 discovery worker failed", error);
-  process.exitCode = 1;
+  console.error("NODE-7 discovery worker failed",error);
+  await pool.end();
+  process.exitCode=1;
 });
