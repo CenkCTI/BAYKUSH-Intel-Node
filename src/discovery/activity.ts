@@ -176,6 +176,7 @@ export async function drainActivityOutboxTransaction(client: PoolClient, limit: 
 
 interface ActivityJobRow {
   attempt_count: number;
+  max_attempts: number;
   id: string;
   subject_type: string;
   subject_key: string;
@@ -217,7 +218,7 @@ async function claimActivityJob(client: PoolClient, workerId: string, policyId:s
          failure_code=NULL, failure_message=NULL
      FROM candidate
      WHERE job.id=candidate.id
-     RETURNING job.id,job.attempt_count,job.subject_type,job.subject_key,job.resolution,
+     RETURNING job.id,job.attempt_count,job.max_attempts,job.subject_type,job.subject_key,job.resolution,
                job.window_start,job.window_end,job.policy_revision_id,
                job.trigger_observation_revision_id`,
     [workerId,policyId],
@@ -434,8 +435,10 @@ export async function processActivityJobTransaction(client:PoolClient,workerId:s
     await client.query("RELEASE SAVEPOINT node8p_activity_job");
     observeHandledWorkerError(error);
     const message=error instanceof Error?error.message.slice(0,500):"Unknown NODE-7 activity projection error";
-    await client.query(`UPDATE node7_projection_jobs SET state='FAILED',lease_owner=NULL,lease_expires_at=NULL,
-      available_at=now()+interval '30 seconds',failure_code='ACTIVITY_PROJECTION_FAILED',failure_message=$2,finished_at=now(),updated_at=now() WHERE id=$1`,[job.id,message]);
+    const decision=classifyQueueFailure(error,job.attempt_count,job.max_attempts,"ACTIVITY_PROJECTION");
+    await client.query(`UPDATE node7_projection_jobs SET state=$2,lease_owner=NULL,lease_expires_at=NULL,
+      available_at=now()+make_interval(secs=>$3),failure_code=$4,failure_message=$5,finished_at=now(),updated_at=now() WHERE id=$1`,
+      [job.id,decision.state,decision.delaySeconds,decision.failureCode,decision.message]);
     return {succeeded:false,attemptCount:job.attempt_count};
   }
 }

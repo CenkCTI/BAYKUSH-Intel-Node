@@ -5,6 +5,7 @@ import { pool, withTransaction } from "../db/pool.js";
 import { canonicalJsonStringify } from "../runtime/raw-record.js";
 import { classifyNode7NoveltyBasis } from "./contracts.js";
 import { activityCandidateSql, type ActivityCandidateVariant } from "./activity-candidate-sql.js";
+import { classifyQueueFailure } from "../runtime/queue-retry.js";
 import { reconcileGeographyTransaction } from "./geography/runtime.js";
 
 function sha256(value: unknown): string {
@@ -95,6 +96,7 @@ export async function queuePendingDiscoveryJobs(limit = 500, activityVariant: Ac
 
 interface DiscoveryJobRow {
   attempt_count: number;
+  max_attempts: number;
   id: string;
   subject_type: string;
   subject_key: string;
@@ -120,7 +122,7 @@ async function claimDiscoveryJob(client: PoolClient, workerId: string, policyId:
          attempt_count=attempt_count+1,started_at=COALESCE(started_at,now()),updated_at=now(),
          failure_code=NULL,failure_message=NULL
      FROM candidate WHERE job.id=candidate.id
-     RETURNING job.id,job.attempt_count,job.subject_type,job.subject_key,job.resolution,job.window_start,job.window_end,
+     RETURNING job.id,job.attempt_count,job.max_attempts,job.subject_type,job.subject_key,job.resolution,job.window_start,job.window_end,
                job.policy_revision_id,job.trigger_entity_history_revision_id,job.trigger_activity_bucket_revision_id`,
     [workerId,policyId],
   );
@@ -487,7 +489,10 @@ export async function processDiscoveryJobTransaction(client:PoolClient,workerId:
   }catch(error){
     observeHandledWorkerError(error);
     const message=error instanceof Error?error.message.slice(0,500):"Unknown NODE-7 discovery error";
-    await client.query(`UPDATE node7_projection_jobs SET state='FAILED',lease_owner=NULL,lease_expires_at=NULL,available_at=now()+interval '30 seconds',failure_code='DISCOVERY_PROJECTION_FAILED',failure_message=$2,finished_at=now(),updated_at=now() WHERE id=$1`,[job.id,message]);
+    const decision=classifyQueueFailure(error,job.attempt_count,job.max_attempts,"DISCOVERY_PROJECTION");
+    await client.query(`UPDATE node7_projection_jobs SET state=$2,lease_owner=NULL,lease_expires_at=NULL,
+      available_at=now()+make_interval(secs=>$3),failure_code=$4,failure_message=$5,finished_at=now(),updated_at=now() WHERE id=$1`,
+      [job.id,decision.state,decision.delaySeconds,decision.failureCode,decision.message]);
     return{succeeded:false,attemptCount:job.attempt_count};
   }
 }
