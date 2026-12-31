@@ -31,7 +31,7 @@ async function seedPair(client: PoolClient, times: Date[]) {
     SELECT entity_key,entity_type,id,first_seen_time,first_seen_date,last_seen_time,last_seen_date,
       first_source_definition_id,last_source_definition_id,observation_count,source_count,revision_acquisition_basis
     FROM entity_history_revisions WHERE id=ANY($1::uuid[])`, [ids]);
-  await client.query("INSERT INTO entity_novelty_outbox(entity_history_revision_id) SELECT unnest($1::uuid[])", [ids]);
+  await client.query("INSERT INTO entity_novelty_outbox(entity_history_revision_id) SELECT unnest($1::uuid[]) ON CONFLICT (entity_history_revision_id) DO UPDATE SET processed_at=NULL", [ids]);
   await client.query("COMMIT");
   return ids;
 }
@@ -147,7 +147,7 @@ async function testCommittedHistoryReplacement(calculation: string, day: Date, r
     const next=replacement.rows[0]?.id;
     assert.ok(next);
     await writer.query("UPDATE entity_history_heads SET current_revision_id=$2 WHERE current_revision_id=$1",[old,next]);
-    await writer.query("INSERT INTO entity_novelty_outbox(entity_history_revision_id) VALUES ($1)",[next]);
+    await writer.query("INSERT INTO entity_novelty_outbox(entity_history_revision_id) VALUES ($1) ON CONFLICT (entity_history_revision_id) DO UPDATE SET processed_at=NULL",[next]);
     const pids=await Promise.all([writer,consumer].map(async c=>(await c.query("SELECT pg_backend_pid() AS pid")).rows[0].pid));
     const pending=Promise.allSettled([reconciliation ? reconcileNoveltyCalculationTransaction(consumer,1) : drainNoveltyOutboxTransaction(consumer,1,true)]);
     let blocked=false;
