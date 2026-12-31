@@ -357,7 +357,6 @@ export async function processNextGeographyJob(workerId: string): Promise<boolean
       return true;
     } catch (error) {
       observeHandledWorkerError(error);
-      const message = error instanceof Error ? error.message.slice(0, 500) : "Unknown NODE-7 geography error";
       const decision=classifyQueueFailure(error,job.attempt_count,job.max_attempts,"GEOGRAPHY_PROJECTION");
       await client.query(
         `UPDATE node7_projection_jobs SET state=$2,lease_owner=NULL,lease_expires_at=NULL,

@@ -488,7 +488,6 @@ export async function processDiscoveryJobTransaction(client:PoolClient,workerId:
     return{succeeded:true,attemptCount:job.attempt_count};
   }catch(error){
     observeHandledWorkerError(error);
-    const message=error instanceof Error?error.message.slice(0,500):"Unknown NODE-7 discovery error";
     const decision=classifyQueueFailure(error,job.attempt_count,job.max_attempts,"DISCOVERY_PROJECTION");
     await client.query(`UPDATE node7_projection_jobs SET state=$2,lease_owner=NULL,lease_expires_at=NULL,
       available_at=now()+make_interval(secs=>$3),failure_code=$4,failure_message=$5,finished_at=now(),updated_at=now() WHERE id=$1`,
