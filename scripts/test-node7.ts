@@ -5,7 +5,7 @@ import { createApiServer } from "../src/api/server.js";
 import { pool } from "../src/db/pool.js";
 import { processNode7ActivityBatch, drainActivityOutboxTransaction, queuePendingActivityProjectionJobsTransaction, processActivityJobTransaction, reconcileActivityTransaction } from "../src/discovery/activity.js";
 import { processNode7ConvergenceBatch, drainConvergenceOutboxTransaction, reconcileConvergenceTransaction, processConvergenceJobTransaction } from "../src/discovery/convergence.js";
-import { processNode7DiscoveryBatch, drainNoveltyOutboxTransaction, reconcileNoveltyTransaction, processDiscoveryJobTransaction } from "../src/discovery/discovery.js";
+import { processNode7DiscoveryBatch, drainNoveltyOutboxTransaction, reconcileNoveltyTransaction, drainCompositionOutboxTransaction, reconcileCompositionTransaction, processDiscoveryJobTransaction } from "../src/discovery/discovery.js";
 import { WorkerTelemetry } from "../src/runtime/worker-telemetry.js";
 
 function sha(value: unknown): string {
@@ -272,6 +272,56 @@ async function retractObservation(observationKey: string): Promise<void> {
      WHERE observation_key=$1`,
     [observationKey, id],
   );
+}
+
+
+async function compositionIncrementalAcceptance(source:SourceRow):Promise<void>{
+  const distinct=await ensureTestSource({sourceKey:"NODE8P_COMPOSITION_B",upstreamOriginKey:"NODE8P_COMPOSITION_ORIGIN_B",sourceClass:"CERT_CSIRT_REPORTING"});
+  const entityKey="CVE-2099-7095";
+  const older=await insertObservation({source,entityKey,sourceRecordId:"node8p-composition-older",observedTime:"2026-08-13T10:15:00Z"});
+  const current=await insertObservation({source:distinct,entityKey,sourceRecordId:"node8p-composition-current",observedTime:"2026-08-13T11:15:00Z"});
+  const c=await pool.connect();
+  try{
+    await c.query("BEGIN");
+    const count=async(sql:string,params:unknown[]=[])=> (await c.query<{n:number}>(sql,params)).rows[0]!.n;
+    await c.query("UPDATE entity_activity_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE processed_at IS NULL AND NOT(entity_observation_revision_id=ANY($1::uuid[]))",[ [older.revisionId,current.revisionId] ]);
+    const activity=await drainActivityOutboxTransaction(c,250);
+    assert.deepEqual(activity,{processed:2,queued:2});
+    for(let i=0;i<1000;i++){const result=await processActivityJobTransaction(c,"node8p-composition-fixture",true);if(!result.succeeded){assert.equal(result.attemptCount,null);break;}}
+    const revisionIds=(await c.query<{id:string}>(`SELECT outbox.entity_activity_revision_id AS id
+      FROM entity_composition_outbox outbox
+      JOIN entity_activity_bucket_revisions revision ON revision.id=outbox.entity_activity_revision_id
+      WHERE outbox.processed_at IS NULL AND revision.entity_key=$1`,[entityKey])).rows.map(row=>row.id);
+    assert.ok(revisionIds.length>=2);
+    const privileges=(await c.query(`SELECT has_table_privilege('baykush_projection','entity_composition_outbox','SELECT') AS read,
+      has_column_privilege('baykush_projection','entity_composition_outbox','processed_at','UPDATE') AS ack,
+      has_table_privilege('baykush_projection','entity_composition_outbox','INSERT,DELETE') AS direct_write,
+      has_table_privilege('baykush_api','entity_composition_outbox','SELECT') AS api_read`)).rows[0];
+    assert.deepEqual(privileges,{read:true,ack:true,direct_write:false,api_read:false});
+    await c.query("UPDATE entity_composition_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE processed_at IS NULL AND NOT(entity_activity_revision_id=ANY($1::uuid[]))",[revisionIds]);
+    await c.query("SAVEPOINT composition_consumer_rollback");
+    const first=await drainCompositionOutboxTransaction(c,1);
+    assert.equal(first.processed,1);
+    await c.query("ROLLBACK TO SAVEPOINT composition_consumer_rollback");
+    assert.equal(await count("SELECT count(*)::int AS n FROM entity_composition_outbox WHERE entity_activity_revision_id=ANY($1::uuid[]) AND processed_at IS NULL",[revisionIds]),revisionIds.length);
+    const drained=await drainCompositionOutboxTransaction(c,250);
+    assert.equal(drained.processed,revisionIds.length);
+    const process=async()=>{for(let i=0;i<1000;i++){const result=await processDiscoveryJobTransaction(c,"node8p-composition-fixture",true);if(!result.succeeded){assert.equal(result.attemptCount,null);return;}}throw new Error("Composition jobs did not converge");};
+    await process();
+    const predecessor=(await c.query<{previous_activity_bucket_revision_id:string|null}>(`SELECT input.previous_activity_bucket_revision_id
+      FROM discovery_finding_heads head
+      JOIN discovery_finding_revisions revision ON revision.id=head.current_revision_id
+      JOIN discovery_finding_inputs input ON input.finding_revision_id=revision.id
+      WHERE head.entity_key=$1 AND head.finding_type='COMPOSITION_EXPANSION' AND revision.current_activity_bucket_revision_id IS NOT NULL
+      ORDER BY revision.window_start DESC LIMIT 10`,[entityKey])).rows;
+    assert.ok(predecessor.some(row=>row.previous_activity_bucket_revision_id!==null),"composition predecessor was not resolved");
+    let reconciliation=await reconcileCompositionTransaction(c,1);
+    for(let i=0;i<1000&&!reconciliation.complete;i++)reconciliation=await reconcileCompositionTransaction(c,250);
+    assert.equal(reconciliation.complete,true);
+    assert.equal((await reconcileCompositionTransaction(c,250)).queued,0);
+    console.log("NODE8P_COMPOSITION_ACCEPTANCE "+JSON.stringify({outboxRepair:true,rollback:true,partialReceipt:true,predecessorResolved:true,reconciliationComplete:true,generation:reconciliation.generation}));
+    await c.query("ROLLBACK");
+  }finally{await c.query("ROLLBACK").catch(()=>{});c.release();}
 }
 
 async function noveltyIncrementalAcceptance(source:SourceRow):Promise<void>{
@@ -656,7 +706,7 @@ async function main(): Promise<void> {
   assert.ok(afterRetraction.rows.every((row) => row.state === "RETRACTED"));
 
   await apiAcceptance("CVE-2099-7001");
-  if(process.env.NODE8P_ACTIVITY_ACCEPTANCE_CONFIRMED==="true") { await activityIncrementalAcceptance(sharedA); await noveltyIncrementalAcceptance(sharedA); }
+  if(process.env.NODE8P_ACTIVITY_ACCEPTANCE_CONFIRMED==="true") { await activityIncrementalAcceptance(sharedA); await noveltyIncrementalAcceptance(sharedA); await compositionIncrementalAcceptance(sharedA); }
   console.log(JSON.stringify({
     schemaVersion: "NODE7_POSTGRES_ACCEPTANCE_V1",
     accepted: true,

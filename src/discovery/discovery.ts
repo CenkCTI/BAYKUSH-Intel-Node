@@ -370,6 +370,114 @@ export async function reconcileNoveltyTransaction(client:PoolClient,limit:number
   const updated=await client.query<{generation:string}>(`UPDATE entity_novelty_reconciliation SET policy_revision_id=$1,capability_sha256=$2,cursor_history_revision_id=$3,complete=$4,generation=generation+CASE WHEN $5 THEN 1 ELSE 0 END,updated_at=now() WHERE singleton RETURNING generation::text`,[policyId,signature,cursor,complete,changed]);
   return{queued,complete,generation:updated.rows[0]!.generation};
 }
+
+interface PendingCompositionOutboxRow { activity_revision_id: string; }
+interface CompositionReplayRow {
+  activity_revision_id: string;
+  entity_type: string;
+  entity_key: string;
+  resolution: "HOUR" | "DAY";
+  bucket_start: Date;
+  bucket_end: Date;
+  policy_revision_id: string;
+}
+
+async function enqueueCompositionRows(client: PoolClient, rows: CompositionReplayRow[]): Promise<number> {
+  let queued = 0;
+  for (const row of rows) {
+    const key = sha256({ projectionKind: "DISCOVERY", inputKind: "ACTIVITY", inputId: row.activity_revision_id, policyRevisionId: row.policy_revision_id });
+    const inserted = await client.query(
+      `INSERT INTO node7_projection_jobs(
+         projection_kind,subject_type,subject_key,resolution,window_start,window_end,policy_revision_id,
+         trigger_activity_bucket_revision_id,idempotency_key
+       ) VALUES ('DISCOVERY',$1,$2,$3,$4,$5,$6,$7,$8)
+       ON CONFLICT (idempotency_key) DO NOTHING`,
+      [row.entity_type,row.entity_key,row.resolution,row.bucket_start.toISOString(),row.bucket_end.toISOString(),row.policy_revision_id,row.activity_revision_id,key],
+    );
+    queued += inserted.rowCount ?? 0;
+    observeCommittedQueueTransition("committedEnqueued", inserted.rowCount ?? 0);
+  }
+  return queued;
+}
+
+export async function drainCompositionOutboxTransaction(client: PoolClient, limit: number): Promise<{processed:number;queued:number}> {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 250) throw new Error("Invalid composition outbox limit");
+  const policyId = (await client.query<{current_revision_id:string}>(
+    "SELECT current_revision_id FROM node7_derivation_policy_heads WHERE policy_key='DISCOVERY' FOR SHARE",
+  )).rows[0]?.current_revision_id;
+  if (!policyId) return { processed: 0, queued: 0 };
+  const events = await client.query<PendingCompositionOutboxRow>(`SELECT entity_activity_revision_id AS activity_revision_id
+    FROM entity_composition_outbox
+    WHERE processed_at IS NULL
+    ORDER BY created_at,entity_activity_revision_id LIMIT $1 FOR UPDATE SKIP LOCKED`, [limit]);
+  if (events.rows.length === 0) return { processed: 0, queued: 0 };
+  const ids = events.rows.map(row => row.activity_revision_id);
+  const rows = await client.query<CompositionReplayRow>(`SELECT head.current_revision_id AS activity_revision_id,
+      revision.entity_type,revision.entity_key,revision.resolution,revision.bucket_start,revision.bucket_end,
+      $2::uuid AS policy_revision_id
+    FROM entity_composition_outbox outbox
+    JOIN entity_activity_bucket_revisions event ON event.id=outbox.entity_activity_revision_id
+    JOIN entity_activity_bucket_heads head
+      ON head.entity_type=event.entity_type AND head.entity_key=event.entity_key
+     AND head.resolution=event.resolution AND head.bucket_start=event.bucket_start
+    JOIN entity_activity_bucket_revisions revision ON revision.id=head.current_revision_id
+    JOIN node7_entity_capabilities capability
+      ON capability.entity_type=revision.entity_type AND capability.composition_enabled=true
+    WHERE outbox.entity_activity_revision_id=ANY($1::uuid[])
+    ORDER BY revision.calculated_at,revision.id`, [ids, policyId]);
+  const queued = await enqueueCompositionRows(client, rows.rows);
+  const ack = await client.query(
+    "UPDATE entity_composition_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE entity_activity_revision_id=ANY($1::uuid[]) AND processed_at IS NULL",
+    [ids],
+  );
+  if ((ack.rowCount ?? 0) !== events.rows.length) throw new Error("Composition outbox acknowledgement mismatch");
+  return { processed: events.rows.length, queued };
+}
+
+export async function reconcileCompositionTransaction(client: PoolClient, limit: number): Promise<{queued:number;complete:boolean;generation:string}> {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 250) throw new Error("Invalid composition reconciliation limit");
+  const policyId = (await client.query<{current_revision_id:string}>(
+    "SELECT current_revision_id FROM node7_derivation_policy_heads WHERE policy_key='DISCOVERY' FOR SHARE",
+  )).rows[0]?.current_revision_id;
+  if (!policyId) return { queued: 0, complete: false, generation: "0" };
+  const caps = await client.query<{entity_type:string;composition_enabled:boolean}>(
+    "SELECT entity_type,composition_enabled FROM node7_entity_capabilities ORDER BY entity_type FOR SHARE",
+  );
+  const signature = sha256(caps.rows);
+  await client.query(
+    `INSERT INTO entity_composition_reconciliation(singleton,policy_revision_id,capability_sha256)
+     VALUES(true,$1,$2) ON CONFLICT(singleton) DO NOTHING`, [policyId, signature],
+  );
+  const state = (await client.query<{policy_revision_id:string;capability_sha256:string;cursor_activity_revision_id:string|null;complete:boolean;generation:string}>(
+    `SELECT policy_revision_id,capability_sha256,cursor_activity_revision_id,complete,generation::text
+     FROM entity_composition_reconciliation WHERE singleton FOR UPDATE`,
+  )).rows[0];
+  if (!state) throw new Error("Missing composition reconciliation state");
+  const changed = state.policy_revision_id !== policyId || state.capability_sha256 !== signature;
+  if (!changed && state.complete) return { queued: 0, complete: true, generation: state.generation };
+  const cursor = changed ? null : state.cursor_activity_revision_id;
+  const page = await client.query<CompositionReplayRow>(`SELECT revision.id AS activity_revision_id,
+      revision.entity_type,revision.entity_key,revision.resolution,revision.bucket_start,revision.bucket_end,
+      $3::uuid AS policy_revision_id
+    FROM entity_activity_bucket_heads head
+    JOIN entity_activity_bucket_revisions revision ON revision.id=head.current_revision_id
+    JOIN node7_entity_capabilities capability
+      ON capability.entity_type=revision.entity_type AND capability.composition_enabled=true
+    WHERE ($1::uuid IS NULL OR revision.id>$1::uuid)
+    ORDER BY revision.id LIMIT $2`, [cursor, limit, policyId]);
+  const queued = await enqueueCompositionRows(client, page.rows);
+  const nextCursor = page.rows.at(-1)?.activity_revision_id ?? cursor;
+  const complete = page.rows.length < limit;
+  const updated = await client.query<{generation:string}>(
+    `UPDATE entity_composition_reconciliation
+     SET policy_revision_id=$1,capability_sha256=$2,cursor_activity_revision_id=$3,complete=$4,
+         generation=generation+CASE WHEN $5 THEN 1 ELSE 0 END,updated_at=now()
+     WHERE singleton RETURNING generation::text`,
+    [policyId, signature, nextCursor, complete, changed],
+  );
+  return { queued, complete, generation: updated.rows[0]!.generation };
+}
+
 export async function processDiscoveryJobTransaction(client:PoolClient,workerId:string,activeOnly=false):Promise<{succeeded:boolean;attemptCount:number|null}>{
   if(!workerId.trim())throw new Error("NODE-7 discovery worker requires a worker id");
   let policyId:string|null=null;
@@ -399,10 +507,11 @@ export async function processNode7DiscoveryBatch(input:{workerId:string;queueLim
   let queued:number;
   if(input.incremental){
     const limit=Math.min(input.queueLimit??250,250);
-    const outbox=await withTransaction(client=>drainNoveltyOutboxTransaction(client,limit));
-    const replay=await withTransaction(client=>reconcileNoveltyTransaction(client,limit));
-    const composition=await queuePendingCompositionJobs(input.queueLimit??500,input.activityCandidateVariant);
-    queued=outbox.queued+replay.queued+composition;
+    const noveltyOutbox=await withTransaction(client=>drainNoveltyOutboxTransaction(client,limit));
+    const noveltyReplay=await withTransaction(client=>reconcileNoveltyTransaction(client,limit));
+    const compositionOutbox=await withTransaction(client=>drainCompositionOutboxTransaction(client,limit));
+    const compositionReplay=await withTransaction(client=>reconcileCompositionTransaction(client,limit));
+    queued=noveltyOutbox.queued+noveltyReplay.queued+compositionOutbox.queued+compositionReplay.queued;
   }else queued=await queuePendingDiscoveryJobs(input.queueLimit??500,input.activityCandidateVariant);
   const processLimit=input.processLimit??100;
   if(!Number.isInteger(processLimit)||processLimit<1||processLimit>1_000)throw new Error("Invalid NODE-7 discovery process limit");
