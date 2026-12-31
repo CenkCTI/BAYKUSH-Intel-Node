@@ -78,6 +78,126 @@ export async function queuePendingGeographyJobs(limit = 250): Promise<number> {
   return queued;
 }
 
+
+interface PendingGeographyOutboxRow { history_revision_id: string; }
+interface GeographyReplayRow {
+  entity_type: string;
+  entity_key: string;
+  history_revision_id: string;
+  policy_revision_id: string;
+  provider_source_definition_id: string;
+}
+
+async function enqueueGeographyRows(client: PoolClient, rows: GeographyReplayRow[]): Promise<number> {
+  const lookupDate = new Date().toISOString().slice(0, 10);
+  let queued = 0;
+  for (const row of rows) {
+    const key = sha256({
+      projectionKind: "GEOGRAPHY", entityType: row.entity_type, entityKey: row.entity_key,
+      historyRevisionId: row.history_revision_id, policyRevisionId: row.policy_revision_id,
+      providerSourceDefinitionId: row.provider_source_definition_id, lookupDate,
+    });
+    const inserted = await client.query(
+      `INSERT INTO node7_projection_jobs(
+         projection_kind,subject_type,subject_key,window_start,window_end,policy_revision_id,
+         trigger_entity_history_revision_id,idempotency_key
+       ) VALUES ('GEOGRAPHY',$1,$2,now(),now()+interval '1 minute',$3,$4,$5)
+       ON CONFLICT (idempotency_key) DO NOTHING`,
+      [row.entity_type, row.entity_key, row.policy_revision_id, row.history_revision_id, key],
+    );
+    queued += inserted.rowCount ?? 0;
+    observeCommittedQueueTransition("committedEnqueued", inserted.rowCount ?? 0);
+  }
+  return queued;
+}
+
+async function activeGeographyProvider(client: PoolClient): Promise<{id:string;refreshHours:number}|null> {
+  const config = node7GeographyConfig();
+  const provider = (await client.query<{source_definition_id:string}>(`SELECT source_definition_id
+    FROM current_source_admissions
+    WHERE source_key='IPINFO_LITE' AND admission_status IN ('ADMITTED','ACTIVE')
+      AND hash_valid=true AND collection_allowed=true AND derived_data_status='ALLOWED'
+      AND public_display_status IN ('ALLOWED','RESTRICTED') LIMIT 1`)).rows[0];
+  return provider ? { id: provider.source_definition_id, refreshHours: config.refreshHours } : null;
+}
+
+export async function drainGeographyOutboxTransaction(client: PoolClient, limit: number): Promise<{processed:number;queued:number}> {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 250) throw new Error("Invalid geography outbox limit");
+  if (!node7GeographyConfig().ipinfoLiteToken) return { processed: 0, queued: 0 };
+  const policyId=(await client.query<{current_revision_id:string}>(
+    "SELECT current_revision_id FROM node7_derivation_policy_heads WHERE policy_key='GEOGRAPHY' FOR SHARE",
+  )).rows[0]?.current_revision_id;
+  const provider=await activeGeographyProvider(client);
+  if (!policyId || !provider) return { processed: 0, queued: 0 };
+  const events=await client.query<PendingGeographyOutboxRow>(`SELECT entity_history_revision_id AS history_revision_id
+    FROM entity_geography_outbox WHERE processed_at IS NULL
+    ORDER BY created_at,entity_history_revision_id LIMIT $1 FOR UPDATE SKIP LOCKED`,[limit]);
+  if(events.rows.length===0)return{processed:0,queued:0};
+  const ids=events.rows.map(row=>row.history_revision_id);
+  const rows=await client.query<GeographyReplayRow>(`SELECT head.current_revision_id AS history_revision_id,
+      history.entity_type,history.entity_key,$2::uuid AS policy_revision_id,$3::uuid AS provider_source_definition_id
+    FROM entity_geography_outbox outbox
+    JOIN entity_history_revisions event ON event.id=outbox.entity_history_revision_id
+    JOIN entity_history_heads head ON head.entity_type=event.entity_type AND head.entity_key=event.entity_key
+    JOIN entity_history_revisions history ON history.id=head.current_revision_id
+    JOIN node7_entity_capabilities capability ON capability.entity_type=history.entity_type AND capability.geography_enabled=true
+    WHERE outbox.entity_history_revision_id=ANY($1::uuid[])
+      AND NOT EXISTS (
+        SELECT 1 FROM geography_projection_receipts receipt
+        WHERE receipt.subject_entity_type=history.entity_type AND receipt.subject_entity_key=history.entity_key
+          AND receipt.provider_source_definition_id=$3 AND receipt.policy_revision_id=$2
+          AND receipt.looked_up_at>now()-make_interval(hours=>$4)
+      )
+    ORDER BY history.calculated_at,history.id`,[ids,policyId,provider.id,provider.refreshHours]);
+  const queued=await enqueueGeographyRows(client,rows.rows);
+  const ack=await client.query("UPDATE entity_geography_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE entity_history_revision_id=ANY($1::uuid[]) AND processed_at IS NULL",[ids]);
+  if((ack.rowCount??0)!==events.rows.length)throw new Error("Geography outbox acknowledgement mismatch");
+  return{processed:events.rows.length,queued};
+}
+
+export async function reconcileGeographyTransaction(client: PoolClient, limit: number): Promise<{queued:number;complete:boolean;generation:string}> {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 250) throw new Error("Invalid geography reconciliation limit");
+  if (!node7GeographyConfig().ipinfoLiteToken) return { queued: 0, complete: true, generation: "0" };
+  const policyId=(await client.query<{current_revision_id:string}>(
+    "SELECT current_revision_id FROM node7_derivation_policy_heads WHERE policy_key='GEOGRAPHY' FOR SHARE",
+  )).rows[0]?.current_revision_id;
+  const provider=await activeGeographyProvider(client);
+  if(!policyId||!provider)return{queued:0,complete:false,generation:"0"};
+  const caps=await client.query<{entity_type:string;geography_enabled:boolean}>(
+    "SELECT entity_type,geography_enabled FROM node7_entity_capabilities ORDER BY entity_type FOR SHARE",
+  );
+  const signature=sha256({caps:caps.rows,provider:provider.id,refreshHours:provider.refreshHours});
+  await client.query(`INSERT INTO entity_geography_reconciliation(singleton,policy_revision_id,capability_sha256)
+    VALUES(true,$1,$2) ON CONFLICT(singleton) DO NOTHING`,[policyId,signature]);
+  const state=(await client.query<{policy_revision_id:string;capability_sha256:string;cursor_history_revision_id:string|null;complete:boolean;generation:string}>(
+    `SELECT policy_revision_id,capability_sha256,cursor_history_revision_id,complete,generation::text
+     FROM entity_geography_reconciliation WHERE singleton FOR UPDATE`)).rows[0];
+  if(!state)throw new Error("Missing geography reconciliation state");
+  const changed=state.policy_revision_id!==policyId||state.capability_sha256!==signature;
+  if(!changed&&state.complete)return{queued:0,complete:true,generation:state.generation};
+  const cursor=changed?null:state.cursor_history_revision_id;
+  const page=await client.query<GeographyReplayRow>(`SELECT head.current_revision_id AS history_revision_id,
+      history.entity_type,history.entity_key,$3::uuid AS policy_revision_id,$4::uuid AS provider_source_definition_id
+    FROM entity_history_heads head JOIN entity_history_revisions history ON history.id=head.current_revision_id
+    JOIN node7_entity_capabilities capability ON capability.entity_type=history.entity_type AND capability.geography_enabled=true
+    WHERE history.entity_type='IP' AND ($1::uuid IS NULL OR history.id>$1::uuid)
+      AND NOT EXISTS (
+        SELECT 1 FROM geography_projection_receipts receipt
+        WHERE receipt.subject_entity_type=history.entity_type AND receipt.subject_entity_key=history.entity_key
+          AND receipt.provider_source_definition_id=$4 AND receipt.policy_revision_id=$3
+          AND receipt.looked_up_at>now()-make_interval(hours=>$5)
+      )
+    ORDER BY history.id LIMIT $2`,[cursor,limit,policyId,provider.id,provider.refreshHours]);
+  const queued=await enqueueGeographyRows(client,page.rows);
+  const nextCursor=page.rows.at(-1)?.history_revision_id??cursor;
+  const complete=page.rows.length<limit;
+  const updated=await client.query<{generation:string}>(`UPDATE entity_geography_reconciliation
+    SET policy_revision_id=$1,capability_sha256=$2,cursor_history_revision_id=$3,complete=$4,
+        generation=generation+CASE WHEN $5 THEN 1 ELSE 0 END,updated_at=now()
+    WHERE singleton RETURNING generation::text`,[policyId,signature,nextCursor,complete,changed]);
+  return{queued,complete,generation:updated.rows[0]!.generation};
+}
+
 interface GeographyJobRow {
   attempt_count: number;
   id: string;
@@ -249,8 +369,11 @@ export async function processNextGeographyJob(workerId: string): Promise<boolean
   return succeeded;
 }
 
-export async function processNode7GeographyBatch(input: { workerId: string; queueLimit?: number; processLimit?: number }): Promise<{ queued: number; processed: number }> {
-  const queued = await queuePendingGeographyJobs(input.queueLimit ?? 250);
+export async function processNode7GeographyBatch(input: { workerId: string; queueLimit?: number; processLimit?: number; incremental?: boolean }): Promise<{ queued: number; processed: number }> {
+  const queued = input.incremental
+    ? (await withTransaction(client => drainGeographyOutboxTransaction(client, Math.min(input.queueLimit ?? 250, 250)))).queued
+      + (await withTransaction(client => reconcileGeographyTransaction(client, Math.min(input.queueLimit ?? 250, 250)))).queued
+    : await queuePendingGeographyJobs(input.queueLimit ?? 250);
   const processLimit = input.processLimit ?? 25;
   if (!Number.isInteger(processLimit) || processLimit < 1 || processLimit > 100) throw new Error("Invalid NODE-7 geography process limit");
   let processed = 0;
