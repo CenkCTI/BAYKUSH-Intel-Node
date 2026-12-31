@@ -12,6 +12,9 @@ const activityFlag=process.env.NODE8P_ACTIVITY_INCREMENTAL_ENABLED??"false";
 const convergenceFlag=process.env.NODE8P_CONVERGENCE_INCREMENTAL_ENABLED??"false";
 const discoveryFlag=process.env.NODE8P_DISCOVERY_INCREMENTAL_ENABLED??"false";
 const geographyFlag=process.env.NODE8P_GEOGRAPHY_INCREMENTAL_ENABLED??"false";
+const stageConcurrencyRaw=process.env.NODE8P_DISCOVERY_STAGE_CONCURRENCY??"1";
+const stageConcurrency=Number(stageConcurrencyRaw);
+if(!Number.isInteger(stageConcurrency)||stageConcurrency<1||stageConcurrency>4)throw new Error("Invalid NODE8P_DISCOVERY_STAGE_CONCURRENCY");
 if(activityFlag!=="true"&&activityFlag!=="false")throw new Error("Invalid NODE8P_ACTIVITY_INCREMENTAL_ENABLED");
 if(convergenceFlag!=="true"&&convergenceFlag!=="false")throw new Error("Invalid NODE8P_CONVERGENCE_INCREMENTAL_ENABLED");
 if(discoveryFlag!=="true"&&discoveryFlag!=="false")throw new Error("Invalid NODE8P_DISCOVERY_INCREMENTAL_ENABLED");
@@ -39,10 +42,18 @@ async function safeStage(name:DiscoveryStage,work:()=>Promise<BatchResult>):Prom
 }
 async function main(): Promise<void> {
   while (!stopping) {
-    const activity=await safeStage("activity",()=>processNode7ActivityBatch({workerId,queueLimit:500,processLimit:100,incremental:activityFlag==="true"}));
-    const convergence=await safeStage("convergence",()=>processNode7ConvergenceBatch({workerId,queueLimit:500,processLimit:100,incremental:convergenceFlag==="true"}));
-    const discovery=await safeStage("discovery",()=>processNode7DiscoveryBatch({workerId,queueLimit:500,processLimit:100,incremental:discoveryFlag==="true"}));
-    const geography=await safeStage("geography",()=>processNode7GeographyBatch({workerId,queueLimit:250,processLimit:25,incremental:geographyFlag==="true"}));
+    const stageWork:Array<[DiscoveryStage,()=>Promise<BatchResult>]>=[
+      ["activity",()=>processNode7ActivityBatch({workerId,queueLimit:500,processLimit:100,incremental:activityFlag==="true"})],
+      ["convergence",()=>processNode7ConvergenceBatch({workerId,queueLimit:500,processLimit:100,incremental:convergenceFlag==="true"})],
+      ["discovery",()=>processNode7DiscoveryBatch({workerId,queueLimit:500,processLimit:100,incremental:discoveryFlag==="true"})],
+      ["geography",()=>processNode7GeographyBatch({workerId,queueLimit:250,processLimit:25,incremental:geographyFlag==="true"})],
+    ];
+    const results:BatchResult[]=[];
+    for(let offset=0;offset<stageWork.length;offset+=stageConcurrency){
+      const batch=stageWork.slice(offset,offset+stageConcurrency);
+      results.push(...await Promise.all(batch.map(([name,work])=>safeStage(name,work))));
+    }
+    const activity=results[0]!,convergence=results[1]!,discovery=results[2]!,geography=results[3]!;
     if(stopping)break;
     const active=activity.queued>0||activity.processed>0||convergence.queued>0||convergence.processed>0
       ||discovery.queued>0||discovery.processed>0||geography.queued>0||geography.processed>0;
