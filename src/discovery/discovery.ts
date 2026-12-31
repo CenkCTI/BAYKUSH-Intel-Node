@@ -92,6 +92,25 @@ export async function queuePendingDiscoveryJobs(limit = 500, activityVariant: Ac
   return queued;
 }
 
+async function queuePendingCompositionJobs(limit = 500, activityVariant: ActivityCandidateVariant = "legacy"): Promise<number> {
+  const rows = await pool.query<PendingActivityRow>(activityCandidateSql("composition", activityVariant), [limit]);
+  let queued = 0;
+  for (const row of rows.rows) {
+    const key = sha256({ projectionKind:"DISCOVERY",inputKind:"ACTIVITY",inputId:row.activity_revision_id,policyRevisionId:row.policy_revision_id });
+    const inserted = await pool.query(
+      `INSERT INTO node7_projection_jobs(
+         projection_kind,subject_type,subject_key,resolution,window_start,window_end,policy_revision_id,
+         trigger_activity_bucket_revision_id,idempotency_key
+       ) VALUES ('DISCOVERY',$1,$2,$3,$4,$5,$6,$7,$8)
+       ON CONFLICT (idempotency_key) DO NOTHING`,
+      [row.entity_type,row.entity_key,row.resolution,row.bucket_start.toISOString(),row.bucket_end.toISOString(),row.policy_revision_id,row.activity_revision_id,key],
+    );
+    queued += inserted.rowCount ?? 0;
+    observeCommittedQueueTransition("committedEnqueued",inserted.rowCount ?? 0);
+  }
+  return queued;
+}
+
 interface DiscoveryJobRow {
   attempt_count: number;
   id: string;
@@ -105,11 +124,12 @@ interface DiscoveryJobRow {
   trigger_activity_bucket_revision_id: string | null;
 }
 
-async function claimDiscoveryJob(client: PoolClient, workerId: string): Promise<DiscoveryJobRow | null> {
+async function claimDiscoveryJob(client: PoolClient, workerId: string, policyId: string | null = null): Promise<DiscoveryJobRow | null> {
   const result = await client.query<DiscoveryJobRow>(
     `WITH candidate AS (
        SELECT id FROM node7_projection_jobs
        WHERE projection_kind='DISCOVERY' AND state IN ('QUEUED','FAILED')
+         AND ($2::uuid IS NULL OR policy_revision_id=$2)
          AND available_at<=now() AND (lease_expires_at IS NULL OR lease_expires_at<now())
        ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT 1
      )
@@ -120,7 +140,7 @@ async function claimDiscoveryJob(client: PoolClient, workerId: string): Promise<
      FROM candidate WHERE job.id=candidate.id
      RETURNING job.id,job.attempt_count,job.subject_type,job.subject_key,job.resolution,job.window_start,job.window_end,
                job.policy_revision_id,job.trigger_entity_history_revision_id,job.trigger_activity_bucket_revision_id`,
-    [workerId],
+    [workerId,policyId],
   );
   return result.rows[0] ?? null;
 }
@@ -287,32 +307,102 @@ async function projectCompositionDiscovery(client: PoolClient, job: DiscoveryJob
   );
 }
 
-export async function processNextDiscoveryJob(workerId:string):Promise<boolean>{
+interface PendingNoveltyOutboxRow { history_revision_id: string; }
+interface NoveltyReplayRow {
+  history_revision_id: string;
+  entity_type: string;
+  entity_key: string;
+  first_seen_time: Date | null;
+  first_seen_date: string | null;
+  calculated_at: Date;
+  policy_revision_id: string;
+}
+async function enqueueNoveltyRows(client: PoolClient, rows: NoveltyReplayRow[]): Promise<number> {
+  let queued=0; const seen=new Set<string>();
+  for(const row of rows){
+    if(seen.has(row.history_revision_id))continue; seen.add(row.history_revision_id);
+    const effective=row.first_seen_time ?? (row.first_seen_date ? new Date(`${row.first_seen_date}T00:00:00.000Z`) : row.calculated_at);
+    const window=dayWindow(effective);
+    const key=sha256({projectionKind:"DISCOVERY",inputKind:"HISTORY",inputId:row.history_revision_id,policyRevisionId:row.policy_revision_id});
+    const inserted=await client.query(
+      `INSERT INTO node7_projection_jobs(projection_kind,subject_type,subject_key,window_start,window_end,policy_revision_id,trigger_entity_history_revision_id,idempotency_key)
+       VALUES ('DISCOVERY',$1,$2,$3,$4,$5,$6,$7) ON CONFLICT (idempotency_key) DO NOTHING`,
+      [row.entity_type,row.entity_key,window.start,window.end,row.policy_revision_id,row.history_revision_id,key]);
+    queued+=inserted.rowCount??0;
+  }
+  return queued;
+}
+export async function drainNoveltyOutboxTransaction(client:PoolClient,limit:number):Promise<{processed:number;queued:number}>{
+  if(!Number.isInteger(limit)||limit<1||limit>250)throw new Error("Invalid novelty outbox limit");
+  const policyId=(await client.query<{current_revision_id:string}>("SELECT current_revision_id FROM node7_derivation_policy_heads WHERE policy_key='DISCOVERY' FOR SHARE")).rows[0]?.current_revision_id;
+  if(!policyId)return{processed:0,queued:0};
+  await client.query("SELECT entity_type FROM node7_entity_capabilities ORDER BY entity_type FOR SHARE");
+  const events=await client.query<PendingNoveltyOutboxRow>(`SELECT entity_history_revision_id AS history_revision_id FROM entity_novelty_outbox WHERE processed_at IS NULL ORDER BY created_at,entity_history_revision_id LIMIT $1 FOR UPDATE SKIP LOCKED`,[limit]);
+  const rows=await client.query<NoveltyReplayRow>(`SELECT revision.id AS history_revision_id,revision.entity_type,revision.entity_key,revision.first_seen_time,revision.first_seen_date::text,revision.calculated_at,$2::uuid AS policy_revision_id
+    FROM entity_history_revisions revision JOIN node7_entity_capabilities capability ON capability.entity_type=revision.entity_type AND capability.novelty_enabled=true
+    WHERE revision.id=ANY($1::uuid[]) ORDER BY revision.id`,[events.rows.map(row=>row.history_revision_id),policyId]);
+  const queued=await enqueueNoveltyRows(client,rows.rows);
+  const ack=await client.query("UPDATE entity_novelty_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE entity_history_revision_id=ANY($1::uuid[]) AND processed_at IS NULL",[events.rows.map(row=>row.history_revision_id)]);
+  if((ack.rowCount??0)!==events.rows.length)throw new Error("Novelty outbox acknowledgement mismatch");
+  return{processed:events.rows.length,queued};
+}
+export async function reconcileNoveltyTransaction(client:PoolClient,limit:number):Promise<{queued:number;complete:boolean;generation:string}>{
+  if(!Number.isInteger(limit)||limit<1||limit>250)throw new Error("Invalid novelty reconciliation limit");
+  const policyId=(await client.query<{current_revision_id:string}>("SELECT current_revision_id FROM node7_derivation_policy_heads WHERE policy_key='DISCOVERY' FOR SHARE")).rows[0]?.current_revision_id;
+  if(!policyId)return{queued:0,complete:false,generation:"0"};
+  const caps=await client.query<{entity_type:string;novelty_enabled:boolean}>("SELECT entity_type,novelty_enabled FROM node7_entity_capabilities ORDER BY entity_type FOR SHARE");
+  const signature=sha256(caps.rows);
+  await client.query(`INSERT INTO entity_novelty_reconciliation(singleton,policy_revision_id,capability_sha256) VALUES(true,$1,$2) ON CONFLICT(singleton) DO NOTHING`,[policyId,signature]);
+  const state=(await client.query<{policy_revision_id:string;capability_sha256:string;cursor_history_revision_id:string|null;complete:boolean;generation:string}>(`SELECT policy_revision_id,capability_sha256,cursor_history_revision_id,complete,generation::text FROM entity_novelty_reconciliation WHERE singleton FOR UPDATE`)).rows[0];
+  if(!state)throw new Error("Missing novelty reconciliation state");
+  const changed=state.policy_revision_id!==policyId||state.capability_sha256!==signature;
+  if(!changed&&state.complete)return{queued:0,complete:true,generation:state.generation};
+  const page=await client.query<NoveltyReplayRow>(`SELECT revision.id AS history_revision_id,revision.entity_type,revision.entity_key,revision.first_seen_time,revision.first_seen_date::text,revision.calculated_at,$3::uuid AS policy_revision_id
+    FROM entity_history_revisions revision JOIN node7_entity_capabilities capability ON capability.entity_type=revision.entity_type AND capability.novelty_enabled=true
+    WHERE ${state.cursor_history_revision_id===null?"$1::uuid IS NULL":"revision.id>$1::uuid"}
+    ORDER BY revision.id LIMIT $2`,[state.cursor_history_revision_id,limit,policyId]);
+  const queued=await enqueueNoveltyRows(client,page.rows);
+  const cursor=page.rows.at(-1)?.history_revision_id??state.cursor_history_revision_id;
+  const complete=page.rows.length<limit;
+  const updated=await client.query<{generation:string}>(`UPDATE entity_novelty_reconciliation SET policy_revision_id=$1,capability_sha256=$2,cursor_history_revision_id=$3,complete=$4,generation=generation+CASE WHEN $5 THEN 1 ELSE 0 END,updated_at=now() WHERE singleton RETURNING generation::text`,[policyId,signature,cursor,complete,changed]);
+  return{queued,complete,generation:updated.rows[0]!.generation};
+}
+export async function processDiscoveryJobTransaction(client:PoolClient,workerId:string,activeOnly=false):Promise<{succeeded:boolean;attemptCount:number|null}>{
   if(!workerId.trim())throw new Error("NODE-7 discovery worker requires a worker id");
-  let attemptCount: number | null = null;
-  const succeeded = await withTransaction(async(client)=>{
-    const job=await claimDiscoveryJob(client,workerId);if (!job) return false;
-    attemptCount = job.attempt_count;
-    try{
-      if(job.trigger_entity_history_revision_id)await projectHistoryDiscovery(client,job);
-      if(job.trigger_activity_bucket_revision_id)await projectCompositionDiscovery(client,job);
-      await client.query(`UPDATE node7_projection_jobs SET state='SUCCEEDED',lease_owner=NULL,lease_expires_at=NULL,finished_at=now(),updated_at=now() WHERE id=$1`,[job.id]);
-      return true;
-    }catch(error){
-      observeHandledWorkerError(error);
-      const message=error instanceof Error?error.message.slice(0,500):"Unknown NODE-7 discovery error";
-      await client.query(`UPDATE node7_projection_jobs SET state='FAILED',lease_owner=NULL,lease_expires_at=NULL,available_at=now()+interval '30 seconds',failure_code='DISCOVERY_PROJECTION_FAILED',failure_message=$2,finished_at=now(),updated_at=now() WHERE id=$1`,[job.id,message]);
-      return false;
-    }
-  });
-  if (attemptCount !== null) observeCommittedClaim(attemptCount);
-  if (succeeded) observeCommittedQueueTransition("committedSucceeded", 1);
-  return succeeded;
+  let policyId:string|null=null;
+  if(activeOnly)policyId=(await client.query<{current_revision_id:string}>("SELECT current_revision_id FROM node7_derivation_policy_heads WHERE policy_key='DISCOVERY' FOR SHARE")).rows[0]?.current_revision_id??null;
+  if(activeOnly&&!policyId)return{succeeded:false,attemptCount:null};
+  const job=await claimDiscoveryJob(client,workerId,policyId);
+  if(!job)return{succeeded:false,attemptCount:null};
+  try{
+    if(job.trigger_entity_history_revision_id)await projectHistoryDiscovery(client,job);
+    if(job.trigger_activity_bucket_revision_id)await projectCompositionDiscovery(client,job);
+    await client.query(`UPDATE node7_projection_jobs SET state='SUCCEEDED',lease_owner=NULL,lease_expires_at=NULL,finished_at=now(),updated_at=now() WHERE id=$1`,[job.id]);
+    return{succeeded:true,attemptCount:job.attempt_count};
+  }catch(error){
+    observeHandledWorkerError(error);
+    const message=error instanceof Error?error.message.slice(0,500):"Unknown NODE-7 discovery error";
+    await client.query(`UPDATE node7_projection_jobs SET state='FAILED',lease_owner=NULL,lease_expires_at=NULL,available_at=now()+interval '30 seconds',failure_code='DISCOVERY_PROJECTION_FAILED',failure_message=$2,finished_at=now(),updated_at=now() WHERE id=$1`,[job.id,message]);
+    return{succeeded:false,attemptCount:job.attempt_count};
+  }
+}
+export async function processNextDiscoveryJob(workerId:string,activeOnly=false):Promise<boolean>{
+  let attemptCount:number|null=null;
+  const succeeded=await withTransaction(async client=>{const result=await processDiscoveryJobTransaction(client,workerId,activeOnly);attemptCount=result.attemptCount;return result.succeeded;});
+  if(attemptCount!==null)observeCommittedClaim(attemptCount);if(succeeded)observeCommittedQueueTransition("committedSucceeded",1);return succeeded;
 }
 
-export async function processNode7DiscoveryBatch(input:{workerId:string;queueLimit?:number;processLimit?:number;activityCandidateVariant?:ActivityCandidateVariant}):Promise<{queued:number;processed:number}>{
-  const queued=await queuePendingDiscoveryJobs(input.queueLimit??500,input.activityCandidateVariant);const processLimit=input.processLimit??100;
+export async function processNode7DiscoveryBatch(input:{workerId:string;queueLimit?:number;processLimit?:number;activityCandidateVariant?:ActivityCandidateVariant;incremental?:boolean}):Promise<{queued:number;processed:number}>{
+  let queued:number;
+  if(input.incremental){
+    const limit=Math.min(input.queueLimit??250,250);
+    const outbox=await withTransaction(client=>drainNoveltyOutboxTransaction(client,limit));
+    const replay=await withTransaction(client=>reconcileNoveltyTransaction(client,limit));
+    const composition=await queuePendingCompositionJobs(input.queueLimit??500,input.activityCandidateVariant);
+    queued=outbox.queued+replay.queued+composition;
+  }else queued=await queuePendingDiscoveryJobs(input.queueLimit??500,input.activityCandidateVariant);
+  const processLimit=input.processLimit??100;
   if(!Number.isInteger(processLimit)||processLimit<1||processLimit>1_000)throw new Error("Invalid NODE-7 discovery process limit");
-  let processed=0;for(let index=0;index<processLimit;index+=1){if(!(await processNextDiscoveryJob(input.workerId)))break;processed+=1;}
+  let processed=0;for(let index=0;index<processLimit;index+=1){if(!(await processNextDiscoveryJob(input.workerId,input.incremental===true)))break;processed+=1;}
   return{queued,processed};
 }

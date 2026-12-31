@@ -5,7 +5,7 @@ import { createApiServer } from "../src/api/server.js";
 import { pool } from "../src/db/pool.js";
 import { processNode7ActivityBatch, drainActivityOutboxTransaction, queuePendingActivityProjectionJobsTransaction, processActivityJobTransaction, reconcileActivityTransaction } from "../src/discovery/activity.js";
 import { processNode7ConvergenceBatch, drainConvergenceOutboxTransaction, reconcileConvergenceTransaction, processConvergenceJobTransaction } from "../src/discovery/convergence.js";
-import { processNode7DiscoveryBatch } from "../src/discovery/discovery.js";
+import { processNode7DiscoveryBatch, drainNoveltyOutboxTransaction, reconcileNoveltyTransaction, processDiscoveryJobTransaction } from "../src/discovery/discovery.js";
 import { WorkerTelemetry } from "../src/runtime/worker-telemetry.js";
 
 function sha(value: unknown): string {
@@ -272,6 +272,37 @@ async function retractObservation(observationKey: string): Promise<void> {
      WHERE observation_key=$1`,
     [observationKey, id],
   );
+}
+
+async function noveltyIncrementalAcceptance(source:SourceRow):Promise<void>{
+  const historyId=await insertHistory({entityKey:"CVE-2099-7099",source,firstSeenTime:"2026-08-13T10:15:00Z",basis:"LIVE_INCREMENTAL"});
+  const c=await pool.connect();
+  try{
+    await c.query("BEGIN");
+    const count=async(sql:string,params:unknown[]=[])=> (await c.query<{n:number}>(sql,params)).rows[0]!.n;
+    await c.query("UPDATE entity_novelty_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE processed_at IS NULL AND entity_history_revision_id<>$1",[historyId]);
+    assert.equal(await count("SELECT count(*)::int AS n FROM entity_novelty_outbox WHERE entity_history_revision_id=$1 AND processed_at IS NULL",[historyId]),1);
+    const privileges=(await c.query(`SELECT has_table_privilege('baykush_projection','entity_novelty_outbox','SELECT') AS read,
+       has_column_privilege('baykush_projection','entity_novelty_outbox','processed_at','UPDATE') AS ack,
+       has_table_privilege('baykush_projection','entity_novelty_outbox','INSERT,DELETE') AS direct_write,
+       has_table_privilege('baykush_api','entity_novelty_outbox','SELECT') AS api_read`)).rows[0];
+    assert.deepEqual(privileges,{read:true,ack:true,direct_write:false,api_read:false});
+    await c.query("SAVEPOINT novelty_incremental");
+    assert.deepEqual(await drainNoveltyOutboxTransaction(c,250),{processed:1,queued:1});
+    const result=await processDiscoveryJobTransaction(c,"node8p-novelty-fixture",true);
+    assert.equal(result.succeeded,true);
+    assert.equal(await count("SELECT count(*)::int AS n FROM discovery_history_projection_receipts WHERE entity_history_revision_id=$1",[historyId]),1);
+    await c.query("ROLLBACK TO SAVEPOINT novelty_incremental");await c.query("RELEASE SAVEPOINT novelty_incremental");
+    assert.equal(await count("SELECT count(*)::int AS n FROM entity_novelty_outbox WHERE entity_history_revision_id=$1 AND processed_at IS NULL",[historyId]),1);
+    assert.deepEqual(await drainNoveltyOutboxTransaction(c,250),{processed:1,queued:1});
+    assert.equal((await processDiscoveryJobTransaction(c,"node8p-novelty-fixture",true)).succeeded,true);
+    let reconciliation=await reconcileNoveltyTransaction(c,1);
+    for(let i=0;i<1000&&!reconciliation.complete;i++)reconciliation=await reconcileNoveltyTransaction(c,250);
+    assert.equal(reconciliation.complete,true);
+    assert.equal((await reconcileNoveltyTransaction(c,250)).queued,0);
+    console.log("NODE8P_NOVELTY_ACCEPTANCE "+JSON.stringify({outboxRepair:true,rollback:true,parity:true,reconciliationComplete:true,generation:reconciliation.generation}));
+    await c.query("ROLLBACK");
+  }finally{await c.query("ROLLBACK").catch(()=>{});c.release();}
 }
 
 async function drain(workerId: string): Promise<void> {
@@ -625,7 +656,7 @@ async function main(): Promise<void> {
   assert.ok(afterRetraction.rows.every((row) => row.state === "RETRACTED"));
 
   await apiAcceptance("CVE-2099-7001");
-  if(process.env.NODE8P_ACTIVITY_ACCEPTANCE_CONFIRMED==="true") await activityIncrementalAcceptance(sharedA);
+  if(process.env.NODE8P_ACTIVITY_ACCEPTANCE_CONFIRMED==="true") { await activityIncrementalAcceptance(sharedA); await noveltyIncrementalAcceptance(sharedA); }
   console.log(JSON.stringify({
     schemaVersion: "NODE7_POSTGRES_ACCEPTANCE_V1",
     accepted: true,
