@@ -5,6 +5,7 @@ import { pool, withTransaction } from "../db/pool.js";
 import { canonicalJsonStringify } from "../runtime/raw-record.js";
 import { classifyNode7NoveltyBasis } from "./contracts.js";
 import { activityCandidateSql, type ActivityCandidateVariant } from "./activity-candidate-sql.js";
+import { reconcileGeographyTransaction } from "./geography/runtime.js";
 
 function sha256(value: unknown): string {
   return createHash("sha256").update(canonicalJsonStringify(value)).digest("hex");
@@ -459,6 +460,18 @@ export async function reconcileCompositionTransaction(client: PoolClient, limit:
   return { queued, complete, generation: updated.rows[0]!.generation };
 }
 
+
+export async function reconcileNode7DiscoveryPolicies(client:PoolClient, limit:number):Promise<{
+  novelty:{queued:number;complete:boolean;generation:string};
+  composition:{queued:number;complete:boolean;generation:string};
+  geography:{queued:number;complete:boolean;generation:string};
+}> {
+  const novelty=await reconcileNoveltyTransaction(client,limit);
+  const composition=await reconcileCompositionTransaction(client,limit);
+  const geography=await reconcileGeographyTransaction(client,limit);
+  return{novelty,composition,geography};
+}
+
 export async function processDiscoveryJobTransaction(client:PoolClient,workerId:string,activeOnly=false):Promise<{succeeded:boolean;attemptCount:number|null}>{
   if(!workerId.trim())throw new Error("NODE-7 discovery worker requires a worker id");
   let policyId:string|null=null;
@@ -489,10 +502,9 @@ export async function processNode7DiscoveryBatch(input:{workerId:string;queueLim
   if(input.incremental){
     const limit=Math.min(input.queueLimit??250,250);
     const noveltyOutbox=await withTransaction(client=>drainNoveltyOutboxTransaction(client,limit));
-    const noveltyReplay=await withTransaction(client=>reconcileNoveltyTransaction(client,limit));
     const compositionOutbox=await withTransaction(client=>drainCompositionOutboxTransaction(client,limit));
-    const compositionReplay=await withTransaction(client=>reconcileCompositionTransaction(client,limit));
-    queued=noveltyOutbox.queued+noveltyReplay.queued+compositionOutbox.queued+compositionReplay.queued;
+    const policyReplay=await withTransaction(client=>reconcileNode7DiscoveryPolicies(client,limit));
+    queued=noveltyOutbox.queued+compositionOutbox.queued+policyReplay.novelty.queued+policyReplay.composition.queued+policyReplay.geography.queued;
   }else queued=await queuePendingDiscoveryJobs(input.queueLimit??500,input.activityCandidateVariant);
   const processLimit=input.processLimit??100;
   if(!Number.isInteger(processLimit)||processLimit<1||processLimit>1_000)throw new Error("Invalid NODE-7 discovery process limit");
