@@ -1,7 +1,9 @@
+import { observeHandledWorkerError, observeCommittedQueueTransition, observeCommittedClaim } from "../runtime/worker-telemetry.js";
 import { createHash } from "node:crypto";
 import type { PoolClient } from "pg";
-import { pool, withTransaction } from "../db/pool.js";
+import { withTransaction } from "../db/pool.js";
 import { canonicalJsonStringify } from "../runtime/raw-record.js";
+import { classifyQueueFailure } from "../runtime/queue-retry.js";
 
 export type Node7ActivityResolution = "HOUR" | "DAY";
 
@@ -73,7 +75,14 @@ interface PendingObservationRow {
 export async function queuePendingActivityProjectionJobs(limit = 500): Promise<number> {
   if (!Number.isInteger(limit) || limit < 1 || limit > 5_000) throw new Error("Invalid NODE-7 activity queue limit");
 
-  const result = await pool.query<PendingObservationRow>(
+  const queued = await withTransaction(client => queuePendingActivityProjectionJobsTransaction(client,limit));
+  observeCommittedQueueTransition("committedEnqueued",queued);
+  return queued;
+}
+
+export async function queuePendingActivityProjectionJobsTransaction(client:PoolClient,limit:number):Promise<number>{
+  if (!Number.isInteger(limit) || limit < 1 || limit > 5_000) throw new Error("Invalid NODE-7 activity queue limit");
+  const result = await client.query<PendingObservationRow>(
     `SELECT revision.id AS revision_id, revision.entity_type, revision.entity_key,
             revision.observed_time, revision.observed_date::text, revision.time_precision,
             policy.current_revision_id AS policy_revision_id
@@ -92,13 +101,27 @@ export async function queuePendingActivityProjectionJobs(limit = 500): Promise<n
     [limit],
   );
 
+  return enqueueActivityRows(client,result.rows);
+}
+
+async function enqueueActivityRows(client: PoolClient, rows: PendingObservationRow[], includePrevious=false): Promise<number> {
+  const previous = includePrevious && rows.length ? await client.query<PendingObservationRow & {trigger_id:string}>(`SELECT child.id AS trigger_id, prior.id AS revision_id,prior.entity_type,prior.entity_key,prior.observed_time,prior.observed_date::text,prior.time_precision,$2::uuid AS policy_revision_id FROM entity_observation_revisions child JOIN entity_observation_revisions prior ON prior.id=child.supersedes_id WHERE child.id=ANY($1::uuid[])`,[rows.map(row=>row.revision_id),rows[0]?.policy_revision_id]) : null;
+  const predecessors=new Map(previous?.rows.map(row=>[row.trigger_id,row])??[]);
   let queued = 0;
-  for (const row of result.rows) {
+  for (const row of (includePrevious ? [...rows].sort((a,b)=>a.revision_id<b.revision_id?-1:a.revision_id>b.revision_id?1:0) : rows)) {
     const windows = activityWindowsForObservation({
       observedTime: row.observed_time?.toISOString() ?? null,
       observedDate: row.observed_date,
       timePrecision: row.time_precision,
     });
+    const prior=predecessors.get(row.revision_id);
+    if(prior){
+      if(prior.entity_type!==row.entity_type||prior.entity_key!==row.entity_key)throw new Error("Activity predecessor identity changed");
+      for(const window of activityWindowsForObservation({observedTime:prior.observed_time?.toISOString()??null,observedDate:prior.observed_date,timePrecision:prior.time_precision})){
+        if(!windows.some(w=>w.resolution===window.resolution&&w.start===window.start))windows.push(window);
+      }
+    }
+    if(includePrevious) windows.sort((a,b)=>`${a.resolution}:${a.start}`.localeCompare(`${b.resolution}:${b.start}`));
     for (const window of windows) {
       const scope = `${window.resolution}:${window.start}`;
       const idempotencyKey = sha256({
@@ -109,7 +132,7 @@ export async function queuePendingActivityProjectionJobs(limit = 500): Promise<n
         entityKey: row.entity_key,
         scope,
       });
-      const inserted = await pool.query(
+      const inserted = await client.query(
         `INSERT INTO node7_projection_jobs(
            projection_kind,subject_type,subject_key,resolution,window_start,window_end,
            policy_revision_id,trigger_observation_revision_id,idempotency_key
@@ -127,12 +150,34 @@ export async function queuePendingActivityProjectionJobs(limit = 500): Promise<n
         ],
       );
       queued += inserted.rowCount ?? 0;
+
     }
   }
   return queued;
 }
 
+
+export async function drainActivityOutboxTransaction(client: PoolClient, limit: number): Promise<{processed:number;queued:number}> {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 250) throw new Error("Invalid activity outbox limit");
+  const policy = await client.query<{current_revision_id:string}>("SELECT current_revision_id FROM node7_derivation_policy_heads WHERE policy_key='CONVERGENCE' FOR SHARE");
+  const policyId = policy.rows[0]?.current_revision_id;
+  if (!policyId) return {processed:0,queued:0};
+  await client.query("SELECT entity_type FROM node7_entity_capabilities ORDER BY entity_type FOR SHARE");
+  const events = await client.query<PendingObservationRow>(`SELECT revision.id AS revision_id, revision.entity_type, revision.entity_key,
+    revision.observed_time, revision.observed_date::text, revision.time_precision, $2::uuid AS policy_revision_id
+    FROM entity_activity_outbox event JOIN entity_observation_revisions revision ON revision.id=event.entity_observation_revision_id
+    JOIN node7_entity_capabilities capability ON capability.entity_type=revision.entity_type AND capability.convergence_enabled=true
+    WHERE event.processed_at IS NULL ORDER BY event.created_at,event.entity_observation_revision_id
+    LIMIT $1 FOR UPDATE OF event SKIP LOCKED`,[limit,policyId]);
+  const queued=await enqueueActivityRows(client,events.rows,true);
+  const ack=await client.query("UPDATE entity_activity_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE entity_observation_revision_id=ANY($1::uuid[]) AND processed_at IS NULL",[events.rows.map(row=>row.revision_id)]);
+  if(ack.rowCount!==events.rows.length) throw new Error("Activity outbox acknowledgement mismatch");
+  return {processed:events.rows.length,queued};
+}
+
 interface ActivityJobRow {
+  attempt_count: number;
+  max_attempts: number;
   id: string;
   subject_type: string;
   subject_key: string;
@@ -155,12 +200,13 @@ interface ActivityObservationRow {
   observed_date: string | null;
 }
 
-async function claimActivityJob(client: PoolClient, workerId: string): Promise<ActivityJobRow | null> {
+async function claimActivityJob(client: PoolClient, workerId: string, policyId:string|null=null): Promise<ActivityJobRow | null> {
   const claimed = await client.query<ActivityJobRow>(
     `WITH candidate AS (
        SELECT id FROM node7_projection_jobs
        WHERE projection_kind='ENTITY_ACTIVITY'
-         AND state IN ('QUEUED','FAILED')
+         AND (state IN ('QUEUED','FAILED') OR (state='RUNNING' AND lease_expires_at<now()))
+         AND ($2::uuid IS NULL OR policy_revision_id=$2)
          AND available_at <= now()
          AND (lease_expires_at IS NULL OR lease_expires_at < now())
        ORDER BY created_at, id
@@ -173,10 +219,10 @@ async function claimActivityJob(client: PoolClient, workerId: string): Promise<A
          failure_code=NULL, failure_message=NULL
      FROM candidate
      WHERE job.id=candidate.id
-     RETURNING job.id,job.subject_type,job.subject_key,job.resolution,
+     RETURNING job.id,job.attempt_count,job.max_attempts,job.subject_type,job.subject_key,job.resolution,
                job.window_start,job.window_end,job.policy_revision_id,
                job.trigger_observation_revision_id`,
-    [workerId],
+    [workerId,policyId],
   );
   return claimed.rows[0] ?? null;
 }
@@ -371,41 +417,93 @@ async function recomputeActivityBucket(client: PoolClient, job: ActivityJobRow):
   );
 }
 
-export async function processNextActivityProjectionJob(workerId: string): Promise<boolean> {
-  if (!workerId.trim()) throw new Error("NODE-7 activity worker requires a worker id");
-  return withTransaction(async (client) => {
-    const job = await claimActivityJob(client, workerId);
-    if (!job) return false;
-    try {
-      await recomputeActivityBucket(client, job);
-      return true;
-    } catch (error) {
-      const message = error instanceof Error ? error.message.slice(0, 500) : "Unknown NODE-7 activity projection error";
-      await client.query(
-        `UPDATE node7_projection_jobs
-         SET state='FAILED',lease_owner=NULL,lease_expires_at=NULL,
-             available_at=now()+interval '30 seconds',failure_code='ACTIVITY_PROJECTION_FAILED',
-             failure_message=$2,finished_at=now(),updated_at=now()
-         WHERE id=$1`,
-        [job.id, message],
-      );
-      return false;
-    }
-  });
+export async function processActivityJobTransaction(client:PoolClient,workerId:string,activeOnly=false):Promise<{succeeded:boolean;attemptCount:number|null}>{
+  if(!workerId.trim()) throw new Error("NODE-7 activity worker requires a worker id");
+  let policyId:string|null=null;
+  if(activeOnly){
+    policyId=(await client.query<{current_revision_id:string}>("SELECT current_revision_id FROM node7_derivation_policy_heads WHERE policy_key='CONVERGENCE' FOR SHARE")).rows[0]?.current_revision_id??null;
+    if(!policyId)return {succeeded:false,attemptCount:null};
+  }
+  const job=await claimActivityJob(client,workerId,policyId);
+  if(!job)return {succeeded:false,attemptCount:null};
+  await client.query("SAVEPOINT node8p_activity_job");
+  try{
+    await recomputeActivityBucket(client,job);
+    await client.query("RELEASE SAVEPOINT node8p_activity_job");
+    return {succeeded:true,attemptCount:job.attempt_count};
+  }catch(error){
+    await client.query("ROLLBACK TO SAVEPOINT node8p_activity_job");
+    await client.query("RELEASE SAVEPOINT node8p_activity_job");
+    observeHandledWorkerError(error);
+    const decision=classifyQueueFailure(error,job.attempt_count,job.max_attempts,"ACTIVITY_PROJECTION");
+    await client.query(`UPDATE node7_projection_jobs SET state=$2,lease_owner=NULL,lease_expires_at=NULL,
+      available_at=now()+make_interval(secs=>$3),failure_code=$4,failure_message=$5,finished_at=now(),updated_at=now() WHERE id=$1`,
+      [job.id,decision.state,decision.delaySeconds,decision.failureCode,decision.message]);
+    return {succeeded:false,attemptCount:job.attempt_count};
+  }
+}
+
+export async function processNextActivityProjectionJob(workerId:string,activeOnly=false):Promise<boolean>{
+  const result=await withTransaction(client=>processActivityJobTransaction(client,workerId,activeOnly));
+  if(result.attemptCount!==null)observeCommittedClaim(result.attemptCount);
+  if(result.succeeded)observeCommittedQueueTransition("committedSucceeded",1);
+  return result.succeeded;
 }
 
 export async function processNode7ActivityBatch(input: {
   workerId: string;
   queueLimit?: number;
   processLimit?: number;
+  incremental?: boolean;
 }): Promise<{ queued: number; processed: number }> {
-  const queued = await queuePendingActivityProjectionJobs(input.queueLimit ?? 500);
+  let queued:number;
+  if(input.incremental){
+    const limit=Math.min(input.queueLimit??250,250);
+    const outbox=await withTransaction(client=>drainActivityOutboxTransaction(client,limit));
+    const replay=await withTransaction(client=>reconcileActivityTransaction(client,limit));
+    queued=outbox.queued+replay.queued;
+    observeCommittedQueueTransition("committedEnqueued",queued);
+  }else queued=await queuePendingActivityProjectionJobs(input.queueLimit??500);
   const processLimit = input.processLimit ?? 100;
   if (!Number.isInteger(processLimit) || processLimit < 1 || processLimit > 1_000) throw new Error("Invalid NODE-7 process limit");
   let processed = 0;
   for (let index = 0; index < processLimit; index += 1) {
-    if (!(await processNextActivityProjectionJob(input.workerId))) break;
+    if (!(await processNextActivityProjectionJob(input.workerId,input.incremental===true))) break;
     processed += 1;
   }
   return { queued, processed };
+}
+
+/** Staged historical reconciliation. Adopt cursor only after transaction commit.
+ * Restart from null on policy/capability changes or unknown commit outcome. */
+export async function replayActivityPage(client: PoolClient, cursor: string | null, limit: number, expectedPolicyId: string): Promise<{cursor:string|null;complete:boolean;queued:number}> {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 250) throw new Error("Invalid activity replay limit");
+  const policy=await client.query<{current_revision_id:string}>("SELECT current_revision_id FROM node7_derivation_policy_heads WHERE policy_key='CONVERGENCE' FOR SHARE");
+  if(policy.rows[0]?.current_revision_id!==expectedPolicyId) throw new Error("Activity replay policy changed");
+  const eligible=await client.query<{entity_type:string;convergence_enabled:boolean}>("SELECT entity_type,convergence_enabled FROM node7_entity_capabilities ORDER BY entity_type FOR SHARE");
+  const page=await client.query<PendingObservationRow>(`SELECT revision.id AS revision_id, revision.entity_type, revision.entity_key,
+    revision.observed_time,revision.observed_date::text,revision.time_precision,$3::uuid AS policy_revision_id
+    FROM entity_observation_revisions revision WHERE ${cursor===null?"$1::uuid IS NULL":"revision.id>$1::uuid"}
+    ORDER BY revision.id LIMIT $2`,[cursor,limit,expectedPolicyId]);
+  const types=new Set(eligible.rows.filter(row=>row.convergence_enabled).map(row=>row.entity_type));
+  const queued=await enqueueActivityRows(client,page.rows.filter(row=>types.has(row.entity_type)),true);
+  return {cursor:page.rows.at(-1)?.revision_id??cursor,complete:page.rows.length<limit,queued};
+}
+
+/** A single durable cursor per active policy and capability set. No history
+ * scan after completion; durable events cover inserts behind the cursor. */
+export async function reconcileActivityTransaction(client:PoolClient,limit:number):Promise<{queued:number;complete:boolean;generation:string}>{
+  if(!Number.isInteger(limit)||limit<1||limit>250)throw new Error("Invalid activity reconciliation limit");
+  const policyId=(await client.query<{current_revision_id:string}>("SELECT current_revision_id FROM node7_derivation_policy_heads WHERE policy_key='CONVERGENCE' FOR SHARE")).rows[0]?.current_revision_id;
+  if(!policyId)return {queued:0,complete:false,generation:"0"};
+  const caps=await client.query<{entity_type:string;convergence_enabled:boolean}>("SELECT entity_type,convergence_enabled FROM node7_entity_capabilities ORDER BY entity_type FOR SHARE");
+  const signature=sha256(caps.rows);
+  await client.query(`INSERT INTO entity_activity_reconciliation(singleton,policy_revision_id,capability_sha256) VALUES(true,$1,$2) ON CONFLICT(singleton) DO NOTHING`,[policyId,signature]);
+  const state=(await client.query<{policy_revision_id:string;capability_sha256:string;cursor_revision_id:string|null;complete:boolean;generation:string}>(`SELECT policy_revision_id,capability_sha256,cursor_revision_id,complete,generation::text FROM entity_activity_reconciliation WHERE singleton FOR UPDATE`)).rows[0];
+  if(!state)throw new Error("Missing activity reconciliation state");
+  const changed=state.policy_revision_id!==policyId||state.capability_sha256!==signature;
+  if(!changed&&state.complete)return {queued:0,complete:true,generation:state.generation};
+  const page=await replayActivityPage(client,changed?null:state.cursor_revision_id,limit,policyId);
+  const updated=await client.query<{generation:string}>(`UPDATE entity_activity_reconciliation SET policy_revision_id=$1,capability_sha256=$2,cursor_revision_id=$3,complete=$4,generation=generation+CASE WHEN $5 THEN 1 ELSE 0 END,updated_at=now() WHERE singleton RETURNING generation::text`,[policyId,signature,page.cursor,page.complete,changed]);
+  return {queued:page.queued,complete:page.complete,generation:updated.rows[0]!.generation};
 }

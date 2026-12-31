@@ -3,9 +3,10 @@ import { createHash, randomUUID } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { createApiServer } from "../src/api/server.js";
 import { pool } from "../src/db/pool.js";
-import { processNode7ActivityBatch } from "../src/discovery/activity.js";
-import { processNode7ConvergenceBatch } from "../src/discovery/convergence.js";
-import { processNode7DiscoveryBatch } from "../src/discovery/discovery.js";
+import { processNode7ActivityBatch, drainActivityOutboxTransaction, queuePendingActivityProjectionJobsTransaction, processActivityJobTransaction, reconcileActivityTransaction } from "../src/discovery/activity.js";
+import { processNode7ConvergenceBatch, drainConvergenceOutboxTransaction, reconcileConvergenceTransaction, processConvergenceJobTransaction } from "../src/discovery/convergence.js";
+import { processNode7DiscoveryBatch, drainNoveltyOutboxTransaction, reconcileNoveltyTransaction, drainCompositionOutboxTransaction, reconcileCompositionTransaction, processDiscoveryJobTransaction } from "../src/discovery/discovery.js";
+import { WorkerTelemetry } from "../src/runtime/worker-telemetry.js";
 
 function sha(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -273,11 +274,106 @@ async function retractObservation(observationKey: string): Promise<void> {
   );
 }
 
+
+async function compositionIncrementalAcceptance(source:SourceRow):Promise<void>{
+  const distinct=await ensureTestSource({sourceKey:"NODE8P_COMPOSITION_B",upstreamOriginKey:"NODE8P_COMPOSITION_ORIGIN_B",sourceClass:"CERT_CSIRT_REPORTING"});
+  const entityKey="CVE-2099-7095";
+  const older=await insertObservation({source,entityKey,sourceRecordId:"node8p-composition-older",observedTime:"2026-08-13T10:15:00Z"});
+  const current=await insertObservation({source:distinct,entityKey,sourceRecordId:"node8p-composition-current",observedTime:"2026-08-13T11:15:00Z"});
+  const c=await pool.connect();
+  try{
+    await c.query("BEGIN");
+    const count=async(sql:string,params:unknown[]=[])=> (await c.query<{n:number}>(sql,params)).rows[0]!.n;
+    await c.query("UPDATE entity_activity_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE processed_at IS NULL AND NOT(entity_observation_revision_id=ANY($1::uuid[]))",[ [older.revisionId,current.revisionId] ]);
+    const activity=await drainActivityOutboxTransaction(c,250);
+    assert.equal(activity.processed,2);
+    assert.ok(activity.queued>=2);
+    for(let i=0;i<1000;i++){const result=await processActivityJobTransaction(c,"node8p-composition-fixture",true);if(!result.succeeded){assert.equal(result.attemptCount,null);break;}}
+    const revisionIds=(await c.query<{id:string}>(`SELECT outbox.entity_activity_revision_id AS id
+      FROM entity_composition_outbox outbox
+      JOIN entity_activity_bucket_revisions revision ON revision.id=outbox.entity_activity_revision_id
+      WHERE outbox.processed_at IS NULL AND revision.entity_key=$1`,[entityKey])).rows.map(row=>row.id);
+    assert.ok(revisionIds.length>=2);
+    const privileges=(await c.query(`SELECT has_table_privilege('baykush_projection','entity_composition_outbox','SELECT') AS read,
+      has_column_privilege('baykush_projection','entity_composition_outbox','processed_at','UPDATE') AS ack,
+      has_table_privilege('baykush_projection','entity_composition_outbox','INSERT,DELETE') AS direct_write,
+      has_table_privilege('baykush_api','entity_composition_outbox','SELECT') AS api_read`)).rows[0];
+    assert.deepEqual(privileges,{read:true,ack:true,direct_write:false,api_read:false});
+    await c.query("UPDATE entity_composition_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE processed_at IS NULL AND NOT(entity_activity_revision_id=ANY($1::uuid[]))",[revisionIds]);
+    await c.query("SAVEPOINT composition_consumer_rollback");
+    const first=await drainCompositionOutboxTransaction(c,1);
+    assert.equal(first.processed,1);
+    await c.query("ROLLBACK TO SAVEPOINT composition_consumer_rollback");
+    assert.equal(await count("SELECT count(*)::int AS n FROM entity_composition_outbox WHERE entity_activity_revision_id=ANY($1::uuid[]) AND processed_at IS NULL",[revisionIds]),revisionIds.length);
+    const drained=await drainCompositionOutboxTransaction(c,250);
+    assert.equal(drained.processed,revisionIds.length);
+    const process=async()=>{for(let i=0;i<1000;i++){const result=await processDiscoveryJobTransaction(c,"node8p-composition-fixture",true);if(!result.succeeded){assert.equal(result.attemptCount,null);return;}}throw new Error("Composition jobs did not converge");};
+    await c.query("UPDATE node7_projection_jobs SET state='RUNNING',lease_owner='stale-discovery',lease_expires_at=now()-interval '1 second' WHERE projection_kind='DISCOVERY' AND subject_key=$1",[entityKey]);
+    await process();
+    const predecessor=(await c.query<{previous_activity_bucket_revision_id:string|null}>(`SELECT input.previous_activity_bucket_revision_id
+      FROM discovery_finding_heads head
+      JOIN discovery_finding_revisions revision ON revision.id=head.current_revision_id
+      JOIN discovery_finding_inputs input ON input.finding_revision_id=revision.id
+      WHERE head.entity_key=$1 AND head.finding_type='COMPOSITION_EXPANSION' AND input.current_activity_bucket_revision_id IS NOT NULL
+      ORDER BY revision.window_start DESC LIMIT 10`,[entityKey])).rows;
+    assert.ok(predecessor.some(row=>row.previous_activity_bucket_revision_id!==null),"composition predecessor was not resolved");
+    let reconciliation=await reconcileCompositionTransaction(c,1);
+    for(let i=0;i<1000&&!reconciliation.complete;i++)reconciliation=await reconcileCompositionTransaction(c,250);
+    assert.equal(reconciliation.complete,true);
+    assert.equal((await reconcileCompositionTransaction(c,250)).queued,0);
+    console.log("NODE8P_COMPOSITION_ACCEPTANCE "+JSON.stringify({outboxRepair:true,rollback:true,partialReceipt:true,predecessorResolved:true,reconciliationComplete:true,generation:reconciliation.generation}));
+    await c.query("ROLLBACK");
+  }finally{await c.query("ROLLBACK").catch(()=>{});c.release();}
+}
+
+async function noveltyIncrementalAcceptance(source:SourceRow):Promise<void>{
+  const historyId=await insertHistory({entityKey:"CVE-2099-7099",source,firstSeenTime:"2026-08-13T10:15:00Z",basis:"LIVE_INCREMENTAL"});
+  const c=await pool.connect();
+  try{
+    await c.query("BEGIN");
+    const count=async(sql:string,params:unknown[]=[])=> (await c.query<{n:number}>(sql,params)).rows[0]!.n;
+    await c.query("UPDATE entity_novelty_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE processed_at IS NULL AND entity_history_revision_id<>$1",[historyId]);
+    assert.equal(await count("SELECT count(*)::int AS n FROM entity_novelty_outbox WHERE entity_history_revision_id=$1 AND processed_at IS NULL",[historyId]),1);
+    const privileges=(await c.query(`SELECT has_table_privilege('baykush_projection','entity_novelty_outbox','SELECT') AS read,
+       has_column_privilege('baykush_projection','entity_novelty_outbox','processed_at','UPDATE') AS ack,
+       has_table_privilege('baykush_projection','entity_novelty_outbox','INSERT,DELETE') AS direct_write,
+       has_table_privilege('baykush_api','entity_novelty_outbox','SELECT') AS api_read`)).rows[0];
+    assert.deepEqual(privileges,{read:true,ack:true,direct_write:false,api_read:false});
+    await c.query("SAVEPOINT novelty_incremental");
+    assert.deepEqual(await drainNoveltyOutboxTransaction(c,250),{processed:1,queued:1});
+    const result=await processDiscoveryJobTransaction(c,"node8p-novelty-fixture",true);
+    assert.equal(result.succeeded,true);
+    assert.equal(await count("SELECT count(*)::int AS n FROM discovery_history_projection_receipts WHERE entity_history_revision_id=$1",[historyId]),1);
+    await c.query("ROLLBACK TO SAVEPOINT novelty_incremental");await c.query("RELEASE SAVEPOINT novelty_incremental");
+    assert.equal(await count("SELECT count(*)::int AS n FROM entity_novelty_outbox WHERE entity_history_revision_id=$1 AND processed_at IS NULL",[historyId]),1);
+    assert.deepEqual(await drainNoveltyOutboxTransaction(c,250),{processed:1,queued:1});
+    assert.equal((await processDiscoveryJobTransaction(c,"node8p-novelty-fixture",true)).succeeded,true);
+    let reconciliation=await reconcileNoveltyTransaction(c,1);
+    for(let i=0;i<1000&&!reconciliation.complete;i++)reconciliation=await reconcileNoveltyTransaction(c,250);
+    assert.equal(reconciliation.complete,true);
+    assert.equal((await reconcileNoveltyTransaction(c,250)).queued,0);
+    console.log("NODE8P_NOVELTY_ACCEPTANCE "+JSON.stringify({outboxRepair:true,rollback:true,parity:true,reconciliationComplete:true,generation:reconciliation.generation}));
+    await c.query("ROLLBACK");
+  }finally{await c.query("ROLLBACK").catch(()=>{});c.release();}
+}
+
 async function drain(workerId: string): Promise<void> {
+  const telemetry = new WorkerTelemetry("DISCOVERY_WORKER");
   for (let round = 0; round < 20; round += 1) {
-    const activity = await processNode7ActivityBatch({ workerId, queueLimit: 1_000, processLimit: 1_000 });
-    const convergence = await processNode7ConvergenceBatch({ workerId, queueLimit: 1_000, processLimit: 1_000 });
-    const discovery = await processNode7DiscoveryBatch({ workerId, queueLimit: 1_000, processLimit: 1_000 });
+    const before = telemetry.snapshot();
+    const activity = await telemetry.measure("activity", () => processNode7ActivityBatch({ workerId, queueLimit: 1_000, processLimit: 1_000 }));
+    const convergence = await telemetry.measure("convergence", () => processNode7ConvergenceBatch({ workerId, queueLimit: 1_000, processLimit: 1_000, activityCandidateVariant: "bounded-receipts" }));
+    const discovery = await telemetry.measure("discovery", () => processNode7DiscoveryBatch({ workerId, queueLimit: 1_000, processLimit: 1_000, activityCandidateVariant: "bounded-receipts" }));
+    const after = telemetry.snapshot();
+    for (const [stage, result] of [["activity", activity], ["convergence", convergence], ["discovery", discovery]] as const) {
+      const current = after.stages[stage], prior = before.stages[stage];
+      assert.ok(current && prior);
+      assert.equal(current.committedEnqueued - prior.committedEnqueued, result.queued);
+      assert.equal(current.committedSucceeded - prior.committedSucceeded, result.processed);
+      assert.ok(current.committedClaims - prior.committedClaims >= result.processed);
+      assert.ok(current.committedRetryClaims <= current.committedClaims);
+      assert.equal(current.latency.count - prior.latency.count, 1);
+    }
     if (activity.queued + activity.processed + convergence.queued + convergence.processed + discovery.queued + discovery.processed === 0) return;
   }
   throw new Error("NODE-7 acceptance did not drain within bounded rounds");
@@ -334,6 +430,179 @@ async function apiAcceptance(entityKey: string): Promise<void> {
   } finally {
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
   }
+}
+
+
+async function activityIncrementalAcceptance(source:SourceRow):Promise<void>{
+  const inst=await insertObservation({source,entityKey:"CVE-2099-7091",sourceRecordId:"node8p-activity-instant",observedTime:"2026-08-13T10:15:00Z"});
+  const date=await insertObservation({source,entityKey:"CVE-2099-7092",sourceRecordId:"node8p-activity-date",observedDate:"2026-08-13"});
+  const ids=[inst.revisionId,date.revisionId];
+  const a=await pool.connect(),b=await pool.connect();
+  try{
+    await a.query("BEGIN");await b.query("BEGIN");
+    await a.query("SET LOCAL statement_timeout='15s'");await b.query("SET LOCAL statement_timeout='15s'");
+    const [x,y]=await Promise.all([drainActivityOutboxTransaction(a,1),drainActivityOutboxTransaction(b,1)]);
+    assert.equal(x.processed,1);assert.equal(y.processed,1);
+  }finally{await a.query("ROLLBACK");await b.query("ROLLBACK");a.release();b.release();}
+  const c=await pool.connect();
+  try{
+    await c.query("BEGIN");
+    const count=async(sql:string,params:unknown[]=[])=> (await c.query<{n:number}>(sql,params)).rows[0]!.n;
+    const pending=()=>count("SELECT count(*)::int AS n FROM entity_activity_outbox WHERE entity_observation_revision_id=ANY($1::uuid[]) AND processed_at IS NULL",[ids]);
+    assert.equal(await pending(),2);
+    const privileges=(await c.query(`SELECT has_table_privilege('baykush_projection','entity_activity_outbox','SELECT') AS read,
+       has_column_privilege('baykush_projection','entity_activity_outbox','processed_at','UPDATE') AS ack,
+       has_table_privilege('baykush_projection','entity_activity_outbox','INSERT,DELETE') AS direct_write,
+       has_table_privilege('baykush_api','entity_activity_outbox','SELECT') AS api_read`)).rows[0];
+    assert.deepEqual(privileges,{read:true,ack:true,direct_write:false,api_read:false});
+    // Isolate only the two new outbox events; changes remain rollback-only.
+    await c.query("UPDATE entity_activity_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE processed_at IS NULL AND NOT(entity_observation_revision_id=ANY($1::uuid[]))",[ids]);
+    const snapshot=async()=>({
+      jobs:(await c.query(`SELECT idempotency_key,policy_revision_id,subject_key,resolution,window_start,window_end,state FROM node7_projection_jobs WHERE trigger_observation_revision_id=ANY($1::uuid[]) ORDER BY idempotency_key`,[ids])).rows,
+      receipts:(await c.query(`SELECT entity_observation_revision_id,policy_revision_id,projection_scope FROM node7_projection_receipts WHERE entity_observation_revision_id=ANY($1::uuid[]) AND projection_kind='ENTITY_ACTIVITY' ORDER BY 1,2,3`,[ids])).rows,
+      heads:(await c.query(`SELECT to_jsonb(r)-'id'-'calculated_at'-'supersedes_id' AS value FROM entity_activity_bucket_heads h JOIN entity_activity_bucket_revisions r ON r.id=h.current_revision_id WHERE h.entity_key IN ('CVE-2099-7091','CVE-2099-7092') ORDER BY h.entity_key,h.resolution,h.bucket_start`)).rows,
+      inputs:(await c.query(`SELECT h.entity_key,h.resolution,h.bucket_start,i.entity_observation_revision_id FROM entity_activity_bucket_heads h JOIN entity_activity_bucket_inputs i ON i.bucket_revision_id=h.current_revision_id WHERE h.entity_key IN ('CVE-2099-7091','CVE-2099-7092') ORDER BY 1,2,3,4`)).rows,
+      members:(await c.query(`SELECT h.entity_key,h.resolution,h.bucket_start,to_jsonb(m)-'bucket_revision_id' AS value FROM entity_activity_bucket_heads h JOIN entity_activity_bucket_members m ON m.bucket_revision_id=h.current_revision_id WHERE h.entity_key IN ('CVE-2099-7091','CVE-2099-7092') ORDER BY 1,2,3,m.source_definition_id`)).rows
+    });
+    const process=async(activeOnly:boolean)=>{
+      for(let i=0;i<1000;i++){
+        const result=await processActivityJobTransaction(c,"node8p-activity-fixture",activeOnly);
+        if(!result.succeeded){assert.equal(result.attemptCount,null);return;}
+      }
+      throw new Error("Activity jobs did not converge");
+    };
+    await c.query("SAVEPOINT activity_legacy");
+    const legacyStart=performance.now();
+    await queuePendingActivityProjectionJobsTransaction(c,500);
+    await process(false);
+    const expected=await snapshot();
+    assert.equal(expected.jobs.length,3);assert.equal(expected.receipts.length,3);assert.equal(expected.heads.length,3);
+    const legacyMs=performance.now()-legacyStart;
+    await c.query("ROLLBACK TO SAVEPOINT activity_legacy");await c.query("RELEASE SAVEPOINT activity_legacy");
+    // Persist a single legacy scope, then prove the outbox repairs the missing scope.
+    await c.query("SAVEPOINT activity_partial");
+    const hour=expected.jobs.find(row=>row.subject_key==="CVE-2099-7091"&&row.resolution==="HOUR");
+    assert.ok(hour);
+    await c.query(`INSERT INTO node7_projection_jobs(projection_kind,subject_type,subject_key,resolution,window_start,window_end,policy_revision_id,trigger_observation_revision_id,idempotency_key)
+      VALUES('ENTITY_ACTIVITY','CVE',$1,$2,$3,$4,$5,$6,$7)`,[hour.subject_key,hour.resolution,hour.window_start,hour.window_end,hour.policy_revision_id,inst.revisionId,hour.idempotency_key]);
+    await c.query("UPDATE node7_projection_jobs SET state='RUNNING',lease_owner='stale-activity',lease_expires_at=now()-interval '1 second' WHERE idempotency_key=$1",[hour.idempotency_key]);
+    await process(true);
+    assert.equal(await count("SELECT count(*)::int AS n FROM node7_projection_receipts WHERE entity_observation_revision_id=$1 AND projection_kind='ENTITY_ACTIVITY'",[inst.revisionId]),1);
+    assert.deepEqual(await drainActivityOutboxTransaction(c,250),{processed:2,queued:2});
+    await process(true);
+    assert.deepEqual(await snapshot(),expected);
+    await c.query("ROLLBACK TO SAVEPOINT activity_partial");await c.query("RELEASE SAVEPOINT activity_partial");
+    await c.query("SAVEPOINT activity_consumer_rollback");
+    assert.deepEqual(await drainActivityOutboxTransaction(c,250),{processed:2,queued:3});
+    assert.equal(await pending(),0);
+    await c.query("ROLLBACK TO SAVEPOINT activity_consumer_rollback");await c.query("RELEASE SAVEPOINT activity_consumer_rollback");
+    assert.equal(await pending(),2);
+    const incrementalStart=performance.now();
+    assert.deepEqual(await drainActivityOutboxTransaction(c,250),{processed:2,queued:3});
+    await process(true);
+    assert.deepEqual(await snapshot(),expected);
+    console.log("NODE8P_ACTIVITY_WORKER_PARITY "+JSON.stringify({jobs:3,legacyMs,incrementalMs:performance.now()-incrementalStart,scope:"migrated-schema-savepoint"}));
+    const convergenceIds=(await c.query<{id:string}>(`SELECT h.current_revision_id AS id FROM entity_activity_bucket_heads h
+      WHERE h.entity_key IN ('CVE-2099-7091','CVE-2099-7092')`)).rows.map(row=>row.id);
+    await c.query("UPDATE entity_convergence_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE processed_at IS NULL AND NOT(entity_activity_revision_id=ANY($1::uuid[]))",[convergenceIds]);
+    assert.equal(await count("SELECT count(*)::int AS n FROM entity_convergence_outbox WHERE entity_activity_revision_id=ANY($1::uuid[]) AND processed_at IS NULL",[convergenceIds]),3);
+    const convergencePrivileges=(await c.query(`SELECT has_table_privilege('baykush_projection','entity_convergence_outbox','SELECT') AS read,
+       has_column_privilege('baykush_projection','entity_convergence_outbox','processed_at','UPDATE') AS ack,
+       has_table_privilege('baykush_projection','entity_convergence_outbox','INSERT,DELETE') AS direct_write,
+       has_table_privilege('baykush_api','entity_convergence_outbox','SELECT') AS api_read`)).rows[0];
+    assert.deepEqual(convergencePrivileges,{read:true,ack:true,direct_write:false,api_read:false});
+    const convergenceProcess=async()=>{
+      for(let i=0;i<1000;i++){
+        const result=await processConvergenceJobTransaction(c,"node8p-convergence-fixture",true);
+        if(!result.succeeded){assert.equal(result.attemptCount,null);return;}
+      }
+      throw new Error("Convergence jobs did not converge");
+    };
+    await c.query("SAVEPOINT convergence_incremental");
+    const convergenceQueued=await drainConvergenceOutboxTransaction(c,250);
+    assert.deepEqual(convergenceQueued,{processed:3,queued:3});
+    await c.query("UPDATE node7_projection_jobs SET state='RUNNING',lease_owner='stale-convergence',lease_expires_at=now()-interval '1 second' WHERE projection_kind='CONVERGENCE' AND trigger_activity_bucket_revision_id=ANY($1::uuid[])",[convergenceIds]);
+    await convergenceProcess();
+    assert.equal(await count("SELECT count(*)::int AS n FROM convergence_projection_receipts WHERE activity_bucket_revision_id=ANY($1::uuid[])",[convergenceIds]),3);
+    await c.query("ROLLBACK TO SAVEPOINT convergence_incremental");await c.query("RELEASE SAVEPOINT convergence_incremental");
+    assert.equal(await count("SELECT count(*)::int AS n FROM entity_convergence_outbox WHERE entity_activity_revision_id=ANY($1::uuid[]) AND processed_at IS NULL",[convergenceIds]),3);
+    const replayFirst=await reconcileConvergenceTransaction(c,1);
+    let replay=replayFirst;
+    for(let i=0;i<1000&&!replay.complete;i++) replay=await reconcileConvergenceTransaction(c,250);
+    assert.equal(replay.complete,true);
+    assert.equal((await reconcileConvergenceTransaction(c,250)).queued,0);
+    console.log("NODE8P_CONVERGENCE_ACCEPTANCE "+JSON.stringify({outboxRepair:true,rollback:true,parity:true,reconciliationComplete:true,generation:replay.generation}));
+    assert.deepEqual(await drainActivityOutboxTransaction(c,250),{processed:0,queued:0});
+    // Discovery-only scaling on identical synthetic revision sets, in rolled-back trials.
+    await c.query("SAVEPOINT activity_benchmark");
+    const fixtureIds=(await c.query<{id:string}>(`INSERT INTO entity_observation_revisions(
+      observation_key,revision_number,state,entity_key,entity_type,entity_role,source_definition_id,source_record_id,canonical_record_id,raw_record_id,
+      observed_time,observed_date,time_precision,observation_basis,acquisition_basis,input_fingerprint)
+      SELECT encode(digest('node8p-fixture-'||g::text,'sha256'),'hex'),1,'ACTIVE','CVE-2099-'||(8000+g),r.entity_type,r.entity_role,r.source_definition_id,r.source_record_id,r.canonical_record_id,r.raw_record_id,
+      r.observed_time,r.observed_date,r.time_precision,r.observation_basis,r.acquisition_basis,encode(digest('node8p-input-'||g::text,'sha256'),'hex')
+      FROM entity_observation_revisions r CROSS JOIN generate_series(1,250) g WHERE r.id=$1 RETURNING id`,[inst.revisionId])).rows.map(row=>row.id);
+    assert.equal(fixtureIds.length,250);
+    const samples:Array<{mode:string;elapsedMs:number;queued:number}>=[];
+    let keys:string[]|null=null;
+    for(const mode of ["legacy","incremental","incremental","legacy","legacy","incremental"]){
+      await c.query("SAVEPOINT activity_trial");
+      const start=performance.now();
+      const queued=mode==="legacy"?await queuePendingActivityProjectionJobsTransaction(c,250):(await drainActivityOutboxTransaction(c,250)).queued;
+      samples.push({mode,elapsedMs:performance.now()-start,queued});
+      assert.equal(queued,500);
+      const actual=(await c.query<{idempotency_key:string}>(`SELECT idempotency_key FROM node7_projection_jobs WHERE trigger_observation_revision_id=ANY($1::uuid[]) ORDER BY idempotency_key`,[fixtureIds])).rows.map(row=>row.idempotency_key);
+      assert.equal(actual.length,500);
+      if(keys===null)keys=actual;else assert.deepEqual(actual,keys);
+      await c.query("ROLLBACK TO SAVEPOINT activity_trial");await c.query("RELEASE SAVEPOINT activity_trial");
+    }
+    console.log("NODE8P_ACTIVITY_SCALING "+JSON.stringify({revisions:250,jobs:500,samples}));
+    await c.query("ROLLBACK TO SAVEPOINT activity_benchmark");await c.query("RELEASE SAVEPOINT activity_benchmark");
+    // A changed timestamp must invalidate the previous hour/day, even when
+    // earlier receipts and successful jobs already exist.
+    await c.query("SAVEPOINT activity_shift");
+    const revision=(await c.query<{id:string}>(`INSERT INTO entity_observation_revisions(
+      observation_key,revision_number,state,entity_key,entity_type,entity_role,source_definition_id,source_record_id,canonical_record_id,raw_record_id,
+      observed_time,observed_date,time_precision,observation_basis,acquisition_basis,input_fingerprint,supersedes_id)
+      SELECT observation_key,revision_number+1,'ACTIVE',entity_key,entity_type,entity_role,source_definition_id,source_record_id,canonical_record_id,raw_record_id,
+      '2026-08-14T11:15:00Z',NULL,'INSTANT',observation_basis,'REPAIR',repeat('a',64),id FROM entity_observation_revisions WHERE id=$1 RETURNING id`,[inst.revisionId])).rows[0]!.id;
+    await c.query("UPDATE entity_observation_heads SET current_revision_id=$1,observed_time='2026-08-14T11:15:00Z',acquisition_basis='REPAIR' WHERE observation_key=$2",[revision,inst.observationKey]);
+    assert.deepEqual(await drainActivityOutboxTransaction(c,250),{processed:1,queued:4});
+    await process(true);
+    assert.equal(await count("SELECT count(*)::int AS n FROM entity_activity_bucket_heads WHERE entity_key='CVE-2099-7091' AND state='EMPTY'"),2);
+    assert.equal(await count("SELECT count(*)::int AS n FROM entity_activity_bucket_heads WHERE entity_key='CVE-2099-7091' AND state='ACTIVE'"),2);
+    assert.equal(await count("SELECT count(*)::int AS n FROM node7_projection_receipts WHERE entity_observation_revision_id=$1 AND projection_kind='ENTITY_ACTIVITY'",[revision]),4);
+    await c.query("ROLLBACK TO SAVEPOINT activity_shift");await c.query("RELEASE SAVEPOINT activity_shift");
+    assert.equal(await count("SELECT count(*)::int AS n FROM entity_activity_outbox WHERE entity_observation_revision_id=$1",[revision]),0);
+    // Durable replay rollback/restart and capability changes.
+    await c.query("SAVEPOINT activity_cursor");
+    const first=await reconcileActivityTransaction(c,1);
+    await c.query("ROLLBACK TO SAVEPOINT activity_cursor");await c.query("RELEASE SAVEPOINT activity_cursor");
+    assert.deepEqual(await reconcileActivityTransaction(c,1),first);
+    let result=first;
+    for(let i=0;i<1000&&!result.complete;i++)result=await reconcileActivityTransaction(c,250);
+    assert.equal(result.complete,true);
+    assert.equal((await reconcileActivityTransaction(c,250)).queued,0);
+    await c.query("UPDATE node7_entity_capabilities SET convergence_enabled=false WHERE entity_type='CVE'");
+    const disabled=await reconcileActivityTransaction(c,1);
+    assert.equal(BigInt(disabled.generation),BigInt(result.generation)+1n);
+    await c.query("UPDATE node7_entity_capabilities SET convergence_enabled=true WHERE entity_type='CVE'");
+    const enabled=await reconcileActivityTransaction(c,1);
+    assert.equal(BigInt(enabled.generation),BigInt(disabled.generation)+1n);
+    // Explicit policy revision activation in a rolled-back scope.
+    const stale=(await c.query<{id:string}>(`UPDATE node7_projection_jobs SET state='QUEUED' WHERE trigger_observation_revision_id=$1 AND projection_kind='ENTITY_ACTIVITY' AND resolution='HOUR' RETURNING id`,[inst.revisionId])).rows[0]!.id;
+    const policy=(await c.query<{id:string}>(`INSERT INTO node7_derivation_policy_revisions(policy_key,revision_number,policy_version,policy_kind,config,represents,does_not_represent,policy_sha256,supersedes_revision_id)
+      SELECT r.policy_key,r.revision_number+1,'node8p-activity-acceptance',r.policy_kind,r.config,r.represents,r.does_not_represent,repeat('0',64),r.id
+      FROM node7_derivation_policy_heads h JOIN node7_derivation_policy_revisions r ON r.id=h.current_revision_id WHERE h.policy_key='CONVERGENCE' RETURNING id`)).rows[0]!.id;
+    let activated=await reconcileActivityTransaction(c,250);
+    assert.equal(BigInt(activated.generation),BigInt(enabled.generation)+1n);
+    for(let i=0;i<1000&&!activated.complete;i++)activated=await reconcileActivityTransaction(c,250);
+    assert.equal(activated.complete,true);
+    await process(true);
+    assert.equal(await count(`SELECT count(*)::int AS n FROM entity_activity_bucket_heads h JOIN entity_activity_bucket_revisions r ON r.id=h.current_revision_id WHERE h.entity_key IN ('CVE-2099-7091','CVE-2099-7092') AND r.policy_revision_id=$1`,[policy]),3);
+    assert.equal(await count("SELECT count(*)::int AS n FROM node7_projection_jobs WHERE id=$1 AND state='QUEUED'",[stale]),1);
+    console.log("NODE8P_ACTIVITY_ACCEPTANCE "+JSON.stringify({concurrentClaims:true,rollback:true,windowCorrection:true,policyActivation:true,capabilityReactivation:true,rolePrivileges:true}));
+    await c.query("ROLLBACK");
+  }finally{await c.query("ROLLBACK").catch(()=>{});c.release();}
 }
 
 async function main(): Promise<void> {
@@ -441,6 +710,7 @@ async function main(): Promise<void> {
   assert.ok(afterRetraction.rows.every((row) => row.state === "RETRACTED"));
 
   await apiAcceptance("CVE-2099-7001");
+  if(process.env.NODE8P_ACTIVITY_ACCEPTANCE_CONFIRMED==="true") { await activityIncrementalAcceptance(sharedA); await noveltyIncrementalAcceptance(sharedA); await compositionIncrementalAcceptance(sharedA); }
   console.log(JSON.stringify({
     schemaVersion: "NODE7_POSTGRES_ACCEPTANCE_V1",
     accepted: true,

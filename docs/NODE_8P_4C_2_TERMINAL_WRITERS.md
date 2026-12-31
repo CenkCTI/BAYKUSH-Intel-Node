@@ -1,0 +1,7 @@
+# NODE-8P.4C.2 — Terminal writer audit
+
+Verified runtime/repository.ts: persistWorkSuccess transitions to SUCCEEDED or QUEUED; persistWorkFailure transitions to FAILED or QUEUED; failClaimedRun updates FAILED separately from source health. Capture only terminal states SUCCEEDED, FAILED, PARTIAL, CANCELLED, matching existing coverage discovery. Do not emit on retry QUEUED or lease RUNNING. Existing coverage job identity is collection_run_id across all states.
+
+Repository-wide search for UPDATE collection_runs returned no results; alternate recovery, administrative, direct SQL and insert writers remain unverified. Prefer evaluating an AFTER INSERT OR UPDATE OF state database trigger to cover these paths without granting ingest direct coverage job access. Trigger must detect entry into terminal state (including terminal inserts), not unrelated updates; use run identity deduplication consistent with legacy. Review reopen and terminal-to-terminal behavior before implementation. Use invoker privileges where feasible; any SECURITY DEFINER requires fixed search_path, explicit qualification and restricted execution. No historical backfill in migration. Preserve legacy reconciliation.
+
+Acceptance: terminal insert/update for all four states; queued retry and running lease exclusion; duplicate and rollback; actual ingest/recovery role permissions; concurrent claims; legacy parity; terminal reopening semantics; full CI. No schema or runtime changes in this audit.

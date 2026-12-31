@@ -106,6 +106,11 @@ try {
   await verifyRoleAttributes();
 
   await transactional("api", async (pool) => {
+    await expectDenied(pool, "SELECT collection_run_id FROM coverage_run_outbox LIMIT 0", "API coverage outbox read");
+    await expectDenied(pool, "SELECT entity_history_revision_id FROM entity_novelty_outbox LIMIT 0", "API novelty outbox read");
+    await expectDenied(pool, "SELECT measurement_calculation_id FROM novelty_calculation_reconciliation LIMIT 0", "API novelty cursor read");
+    await expectDenied(pool, "SELECT canonical_record_id FROM canonical_measurement_outbox LIMIT 0", "API outbox read");
+    await expectDenied(pool, "SELECT raw_record_id FROM raw_measurement_outbox LIMIT 0", "API RAW outbox read");
     await expectAllowed(pool, "SELECT source_key FROM source_definitions LIMIT 1", "API SELECT");
     await expectDenied(pool, "INSERT INTO runtime_heartbeats(component,instance_id,heartbeat_at) VALUES('API','node8c-test',now())", "API INSERT");
     await expectDenied(pool, "UPDATE source_definitions SET display_name=display_name WHERE false", "API UPDATE");
@@ -117,6 +122,16 @@ try {
   });
 
   await transactional("ingest", async (pool) => {
+    await expectAllowed(pool, "INSERT INTO collection_runs(source_definition_id,trigger,purpose,state,idempotency_key,finished_at) SELECT id,'TEST','LIVE_INCREMENTAL','SUCCEEDED','node8p-role-terminal-'||gen_random_uuid()::text,now() FROM source_definitions LIMIT 1", "ingest terminal capture");
+    await expectDenied(pool, "INSERT INTO coverage_run_outbox(collection_run_id) SELECT id FROM collection_runs WHERE false", "ingest direct coverage enqueue");
+    await expectDenied(pool, "UPDATE coverage_run_outbox SET processed_at=now() WHERE false", "ingest coverage acknowledgement");
+    await expectDenied(pool, "SELECT entity_history_revision_id FROM entity_novelty_outbox LIMIT 0", "ingest novelty outbox read");
+    await expectAllowed(pool, "INSERT INTO canonical_measurement_outbox(canonical_record_id) SELECT id FROM canonical_evidence_records WHERE false ON CONFLICT DO NOTHING", "ingest outbox enqueue");
+    await expectAllowed(pool, "INSERT INTO raw_measurement_outbox(raw_record_id) SELECT id FROM raw_source_records WHERE false ON CONFLICT DO NOTHING", "ingest RAW outbox enqueue");
+    await expectDenied(pool, "UPDATE canonical_measurement_outbox SET processed_at=now() WHERE false", "ingest outbox acknowledgement");
+    await expectDenied(pool, "UPDATE raw_measurement_outbox SET processed_at=now() WHERE false", "ingest RAW outbox acknowledgement");
+    await expectDenied(pool, "SELECT canonical_record_id FROM canonical_measurement_outbox LIMIT 0", "ingest outbox read");
+    await expectDenied(pool, "SELECT raw_record_id FROM raw_measurement_outbox LIMIT 0", "ingest RAW outbox read");
     await expectAllowed(pool, "INSERT INTO runtime_heartbeats(component,instance_id,heartbeat_at) VALUES('WORKER','node8c-ingest',now())", "ingest heartbeat INSERT");
     await expectAllowed(pool, "UPDATE raw_source_records SET payload=payload WHERE false", "ingest raw UPDATE surface");
     await expectAllowed(pool, "UPDATE historical_backfill_segments SET updated_at=updated_at WHERE false", "ingest backfill UPDATE surface");
@@ -125,6 +140,25 @@ try {
   });
 
   await transactional("projection", async (pool) => {
+    await expectAllowed(pool, "SELECT collection_run_id FROM coverage_run_outbox WHERE processed_at IS NULL LIMIT 1 FOR UPDATE SKIP LOCKED", "projection coverage outbox claim");
+    await expectAllowed(pool, "UPDATE coverage_run_outbox SET processed_at=now() WHERE false", "projection coverage acknowledgement");
+    await expectDenied(pool, "INSERT INTO coverage_run_outbox(collection_run_id) SELECT id FROM collection_runs WHERE false", "projection direct coverage enqueue");
+    await expectDenied(pool, "DELETE FROM coverage_run_outbox WHERE false", "projection coverage outbox delete");
+    await expectAllowed(pool, "SELECT entity_history_revision_id FROM entity_novelty_outbox WHERE processed_at IS NULL LIMIT 1 FOR UPDATE SKIP LOCKED", "projection novelty claim");
+    await expectAllowed(pool, "INSERT INTO entity_novelty_outbox(entity_history_revision_id) SELECT id FROM entity_history_revisions WHERE false ON CONFLICT DO NOTHING", "projection novelty publish");
+    await expectAllowed(pool, "UPDATE entity_novelty_outbox SET processed_at=now() WHERE false", "projection novelty acknowledge");
+    await expectDenied(pool, "DELETE FROM entity_novelty_outbox WHERE false", "projection novelty outbox delete");
+    await expectAllowed(pool, "SELECT measurement_calculation_id FROM novelty_calculation_reconciliation WHERE state='PENDING' LIMIT 1 FOR UPDATE SKIP LOCKED", "projection novelty cursor claim");
+    await expectAllowed(pool, "UPDATE novelty_calculation_reconciliation SET state=state WHERE false", "projection novelty cursor update");
+    await expectDenied(pool, "DELETE FROM novelty_calculation_reconciliation WHERE false", "projection novelty cursor delete");
+    await expectAllowed(pool, "SELECT canonical_record_id FROM canonical_measurement_outbox WHERE processed_at IS NULL LIMIT 1 FOR UPDATE SKIP LOCKED", "projection outbox claim");
+    await expectAllowed(pool, "SELECT raw_record_id FROM raw_measurement_outbox WHERE processed_at IS NULL LIMIT 1 FOR UPDATE SKIP LOCKED", "projection RAW outbox claim");
+    await expectAllowed(pool, "UPDATE canonical_measurement_outbox SET processed_at=now() WHERE false", "projection outbox acknowledgement");
+    await expectAllowed(pool, "UPDATE raw_measurement_outbox SET processed_at=now() WHERE false", "projection RAW outbox acknowledgement");
+    await expectDenied(pool, "DELETE FROM canonical_measurement_outbox WHERE false", "projection outbox delete");
+    await expectDenied(pool, "DELETE FROM raw_measurement_outbox WHERE false", "projection RAW outbox delete");
+    await expectDenied(pool, "INSERT INTO canonical_measurement_outbox(canonical_record_id) SELECT id FROM canonical_evidence_records WHERE false", "projection outbox enqueue");
+    await expectDenied(pool, "INSERT INTO raw_measurement_outbox(raw_record_id) SELECT id FROM raw_source_records WHERE false", "projection RAW outbox enqueue");
     await expectAllowed(pool, "INSERT INTO runtime_heartbeats(component,instance_id,heartbeat_at) VALUES('MEASUREMENT','node8c-projection',now())", "projection heartbeat INSERT");
     await expectAllowed(pool, "UPDATE entity_observation_heads SET updated_at=updated_at WHERE false", "projection entity UPDATE surface");
     await expectAllowed(pool, "DELETE FROM measurement_dirty_buckets WHERE false", "projection dirty-work DELETE");
@@ -134,6 +168,8 @@ try {
   });
 
   await transactional("stream", async (pool) => {
+    await expectDenied(pool, "SELECT canonical_record_id FROM canonical_measurement_outbox LIMIT 0", "stream outbox read");
+    await expectDenied(pool, "SELECT raw_record_id FROM raw_measurement_outbox LIMIT 0", "stream RAW outbox read");
     await expectAllowed(pool, "INSERT INTO runtime_heartbeats(component,instance_id,heartbeat_at) VALUES('STREAM_WORKER','node8c-stream',now())", "stream heartbeat INSERT");
     await expectAllowed(pool, "UPDATE stream_sessions SET updated_at=updated_at WHERE false", "stream session UPDATE surface");
     await expectAllowed(pool, "DELETE FROM stream_segment_payloads WHERE false", "stream retention DELETE");
@@ -142,6 +178,8 @@ try {
   });
 
   await transactional("recovery", async (pool) => {
+    await expectDenied(pool, "SELECT canonical_record_id FROM canonical_measurement_outbox LIMIT 0", "recovery outbox read");
+    await expectDenied(pool, "SELECT raw_record_id FROM raw_measurement_outbox LIMIT 0", "recovery RAW outbox read");
     await expectAllowed(pool, "INSERT INTO runtime_heartbeats(component,instance_id,heartbeat_at) VALUES('RECOVERY_WORKER','node8c-recovery',now())", "recovery heartbeat INSERT");
     await expectAllowed(pool, "UPDATE stream_recovery_requests SET updated_at=updated_at WHERE false", "recovery request UPDATE surface");
     await expectAllowed(pool, "UPDATE routing_recovery_minute_heads SET updated_at=updated_at WHERE false", "recovery routing UPDATE surface");

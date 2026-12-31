@@ -1,3 +1,4 @@
+import { observeHandledWorkerError, observeCommittedQueueTransition, observeCommittedClaim } from "../../runtime/worker-telemetry.js";
 import type { PoolClient } from "pg";
 import { pool, withTransaction } from "../../db/pool.js";
 import { safeFailureMessage } from "../../runtime/failure.js";
@@ -123,12 +124,12 @@ async function markMeasurementBucketsForCoverage(
   );
 }
 
-export async function discoverCoverageJobs(limit = 250): Promise<number> {
+export async function discoverCoverageJobsTransaction(client: Pick<PoolClient, "query">, limit: number): Promise<number> {
   if (!Number.isInteger(limit) || limit < 1 || limit > 5_000) {
     throw new Error("Invalid coverage discovery limit");
   }
 
-  const result = await pool.query(
+  const result = await client.query(
     `INSERT INTO coverage_reconciliation_jobs(
        collection_run_id,source_definition_id,state
      )
@@ -145,6 +146,12 @@ export async function discoverCoverageJobs(limit = 250): Promise<number> {
     [limit],
   );
   return result.rowCount ?? 0;
+}
+
+export async function discoverCoverageJobs(limit = 250): Promise<number> {
+  const enqueued = await discoverCoverageJobsTransaction(pool,limit);
+  observeCommittedQueueTransition("committedEnqueued", enqueued);
+  return enqueued;
 }
 
 async function claimCoverageJob(workerId: string): Promise<CoverageJob | null> {
@@ -391,7 +398,7 @@ async function insertAcquisitionWindows(client: PoolClient, job: CoverageJob): P
 }
 
 async function persistCoverageJobSuccess(job: CoverageJob, workerId: string): Promise<void> {
-  await withTransaction(async (client) => {
+  const committed = await withTransaction(async (client) => {
     const lease = await client.query(
       `SELECT 1
        FROM coverage_reconciliation_jobs
@@ -399,20 +406,22 @@ async function persistCoverageJobSuccess(job: CoverageJob, workerId: string): Pr
        FOR UPDATE`,
       [job.id, workerId],
     );
-    if (!lease.rowCount) return;
+    if (!lease.rowCount) return 0;
 
     await insertAcquisitionWindows(client, job);
     const instant = job.scheduledFor ?? job.runFinishedAt ?? job.runCreatedAt;
     await markCoverageBucketDirty(client, job.sourceDefinitionId, instant, "COLLECTION_RUN_TERMINAL");
 
-    await client.query(
+    const updated = await client.query(
       `UPDATE coverage_reconciliation_jobs
        SET state='SUCCEEDED',finished_at=now(),lease_owner=NULL,
            lease_expires_at=NULL,failure_code=NULL,failure_message=NULL,updated_at=now()
        WHERE id=$1`,
       [job.id],
     );
+    return updated.rowCount ?? 0;
   });
+  observeCommittedQueueTransition("committedSucceeded", committed);
 }
 
 async function persistCoverageJobFailure(
@@ -453,9 +462,11 @@ async function persistCoverageJobFailure(
 export async function reconcileCoverageJobTick(workerId: string): Promise<boolean> {
   const job = await claimCoverageJob(workerId);
   if (!job) return false;
+  observeCommittedClaim(job.attemptCount);
   try {
     await persistCoverageJobSuccess(job, workerId);
   } catch (error) {
+      observeHandledWorkerError(error);
     await persistCoverageJobFailure(job, workerId, error);
   }
   return true;
@@ -740,7 +751,7 @@ export async function coverageAggregationTick(workerId: string): Promise<boolean
   if (!bucket) return false;
   const evaluation = await evaluateCoverageBucket(bucket);
 
-  await withTransaction(async (client) => {
+  const removed = await withTransaction(async (client) => {
     const dirty = await client.query(
       `SELECT 1
        FROM source_coverage_dirty_buckets
@@ -755,7 +766,7 @@ export async function coverageAggregationTick(workerId: string): Promise<boolean
         workerId,
       ],
     );
-    if (!dirty.rowCount) return;
+    if (!dirty.rowCount) return 0;
 
     const head = await client.query<{
       current_revision_id: string;
@@ -832,7 +843,7 @@ export async function coverageAggregationTick(workerId: string): Promise<boolean
       await markMeasurementBucketsForCoverage(client, bucket.sourceKey, bucket);
     }
 
-    await client.query(
+    const deleted = await client.query(
       `DELETE FROM source_coverage_dirty_buckets
        WHERE source_definition_id=$1 AND granularity=$2 AND bucket_start=$3
          AND dirty_revision=$4::bigint AND lease_owner=$5`,
@@ -844,7 +855,9 @@ export async function coverageAggregationTick(workerId: string): Promise<boolean
         workerId,
       ],
     );
+    return deleted.rowCount ?? 0;
   });
+  observeCommittedQueueTransition("committedRemoved", removed);
 
   return true;
 }

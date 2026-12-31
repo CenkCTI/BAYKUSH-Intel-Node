@@ -1,4 +1,6 @@
+import { observeHandledWorkerError, observeCommittedQueueTransition, observeCommittedClaim } from "../../runtime/worker-telemetry.js";
 import type { PoolClient } from "pg";
+import { enqueueProjectionCandidates, type ProjectionVariant } from "./candidate-sql.js";
 import { pool, withTransaction } from "../../db/pool.js";
 import { safeFailureMessage } from "../../runtime/failure.js";
 import { retryDelaySeconds } from "../../runtime/retry.js";
@@ -14,11 +16,7 @@ import type {
   RawProjectionInput,
 } from "./types.js";
 
-const RAW_MEASUREMENT_KEYS = [
-  "vulnerability.cisa_kev.membership_removals_observed",
-  "vulnerability.cisa_kev.catalog_size",
-  "exploitation.epss.scored_records",
-] as const;
+
 
 export interface ClaimedProjectionJob {
   id: string;
@@ -85,77 +83,25 @@ function iso(value: Date | null): string | null {
   return value?.toISOString() ?? null;
 }
 
-export async function discoverProjectionJobs(limit = 500): Promise<number> {
+export async function discoverProjectionJobs(limit = 500, variant: ProjectionVariant = "legacy"): Promise<number> {
   if (!Number.isInteger(limit) || limit < 1 || limit > 5_000) {
     throw new Error("Invalid projection discovery limit");
   }
-
-  return withTransaction(async (client) => {
-    const canonical = await client.query(
-      `INSERT INTO measurement_projection_jobs(
-         measurement_calculation_id,target_kind,canonical_record_id,
-         source_definition_id,projector_key,state
-       )
-       SELECT heads.active_calculation_id,'CANONICAL_RECORD',canonical.id,
-              canonical.source_definition_id,calculation.projector_key,'QUEUED'
-       FROM canonical_evidence_records canonical
-       JOIN source_definitions source ON source.id=canonical.source_definition_id
-       CROSS JOIN measurement_definition_heads heads
-       JOIN measurement_definitions definition ON definition.id=heads.active_definition_id
-       JOIN measurement_calculation_versions calculation ON calculation.id=heads.active_calculation_id
-       WHERE source.enabled = true
-         AND definition.source_scope ? source.source_key
-         AND definition.record_kind_scope ? canonical.record_kind
-         AND NOT EXISTS (
-           SELECT 1 FROM measurement_projection_jobs existing
-           WHERE existing.measurement_calculation_id=heads.active_calculation_id
-             AND existing.canonical_record_id=canonical.id
-         )
-       ORDER BY canonical.created_at,definition.measurement_key
-       LIMIT $1
-       ON CONFLICT DO NOTHING`,
-      [limit],
-    );
-
-    const remaining = Math.max(0, limit - (canonical.rowCount ?? 0));
-    if (remaining === 0) return canonical.rowCount ?? 0;
-
-    const raw = await client.query(
-      `INSERT INTO measurement_projection_jobs(
-         measurement_calculation_id,target_kind,raw_record_id,
-         source_definition_id,projector_key,state
-       )
-       SELECT heads.active_calculation_id,'RAW_RECORD',raw.id,
-              raw.source_definition_id,calculation.projector_key,'QUEUED'
-       FROM raw_source_records raw
-       JOIN source_definitions source ON source.id=raw.source_definition_id
-       CROSS JOIN measurement_definition_heads heads
-       JOIN measurement_definitions definition ON definition.id=heads.active_definition_id
-       JOIN measurement_calculation_versions calculation ON calculation.id=heads.active_calculation_id
-       WHERE source.enabled = true
-         AND definition.source_scope ? source.source_key
-         AND definition.measurement_key=ANY($1::text[])
-         AND NOT EXISTS (
-           SELECT 1 FROM measurement_projection_jobs existing
-           WHERE existing.measurement_calculation_id=heads.active_calculation_id
-             AND existing.raw_record_id=raw.id
-         )
-       ORDER BY raw.created_at,definition.measurement_key
-       LIMIT $2
-       ON CONFLICT DO NOTHING`,
-      [[...RAW_MEASUREMENT_KEYS], remaining],
-    );
-
-    return (canonical.rowCount ?? 0) + (raw.rowCount ?? 0);
-  });
+  const enqueued = await withTransaction((client) =>
+    enqueueProjectionCandidates((sql, values) => client.query(sql, values), limit, variant));
+  observeCommittedQueueTransition("committedEnqueued", enqueued);
+  return enqueued;
 }
 
 const projectionSourceKeys = [...measurementSourceProjectors.keys()];
 let projectionSourceCursor = 0;
 
+// Staged single-dispatcher replay: UUID discovery order is not revision order.
+export type ProjectionDispatchOrder = "legacy" | "replay-chronological";
 async function claimProjectionJobForSource(
   workerId: string,
   sourceKey: string,
+  order: ProjectionDispatchOrder,
 ): Promise<ClaimedProjectionJob | null> {
   return withTransaction(async (client) => {
     const selected = await client.query<{
@@ -177,13 +123,17 @@ async function claimProjectionJobForSource(
        JOIN measurement_calculation_versions calculation ON calculation.id=job.measurement_calculation_id
        JOIN measurement_definitions definition ON definition.id=calculation.measurement_definition_id
        JOIN source_definitions source ON source.id=job.source_definition_id
+       ${order==="replay-chronological" ? `LEFT JOIN canonical_evidence_records replay_canonical ON replay_canonical.id=job.canonical_record_id
+       LEFT JOIN raw_source_records replay_raw ON replay_raw.id=COALESCE(job.raw_record_id,replay_canonical.raw_record_id)` : ""}
        WHERE source.source_key=$1
          AND source.enabled = true
          AND (
            (job.state='QUEUED' AND job.available_at<=now())
            OR (job.state='RUNNING' AND job.lease_expires_at<now())
          )
-       ORDER BY job.created_at
+       ORDER BY ${order==="replay-chronological"
+         ? "CASE job.target_kind WHEN 'CANONICAL_RECORD' THEN 0 ELSE 1 END,COALESCE(replay_canonical.created_at,replay_raw.created_at),definition.measurement_key,replay_raw.created_at,replay_raw.id,job.id"
+         : "job.created_at"}
        FOR UPDATE OF job SKIP LOCKED
        LIMIT 1`,
       [sourceKey],
@@ -217,7 +167,7 @@ async function claimProjectionJobForSource(
   });
 }
 
-async function claimProjectionJob(workerId: string): Promise<ClaimedProjectionJob | null> {
+async function claimProjectionJob(workerId: string,order:ProjectionDispatchOrder): Promise<ClaimedProjectionJob | null> {
   if (projectionSourceKeys.length === 0) return null;
 
   for (let offset = 0; offset < projectionSourceKeys.length; offset += 1) {
@@ -225,7 +175,7 @@ async function claimProjectionJob(workerId: string): Promise<ClaimedProjectionJo
     const sourceKey = projectionSourceKeys[index];
     if (!sourceKey) continue;
 
-    const job = await claimProjectionJobForSource(workerId, sourceKey);
+    const job = await claimProjectionJobForSource(workerId, sourceKey,order);
     if (!job) continue;
 
     projectionSourceCursor = (index + 1) % projectionSourceKeys.length;
@@ -356,39 +306,64 @@ async function loadRawInput(job: ClaimedProjectionJob): Promise<RawProjectionInp
   };
 }
 
+type DirtyBucket = { calculationId: string; granularity: string; start: string; end: string; reasons: string[] };
+
+/** Transaction-local candidate. Flush once before commit; never reuse across transactions. */
+export class DirtyBucketAccumulator {
+  private readonly buckets = new Map<string, DirtyBucket>();
+  constructor(private readonly coalesce = true) {}
+
+  add(bucket: DirtyBucket): void {
+    const key = JSON.stringify([bucket.calculationId,bucket.granularity,bucket.start]);
+    const existing = this.buckets.get(key);
+    if (existing) existing.reasons.push(...bucket.reasons);
+    else this.buckets.set(key,bucket);
+  }
+
+  async flush(client: PoolClient): Promise<void> {
+    for (const key of [...this.buckets.keys()].sort()) {
+      const bucket = this.buckets.get(key);
+      if (!bucket) throw new Error("Missing accumulated dirty bucket");
+      if (this.coalesce) await writeDirtyBucket(client,bucket);
+      else for (const reason of bucket.reasons) await writeDirtyBucket(client,{...bucket,reasons:[reason]});
+    }
+    this.buckets.clear();
+  }
+}
+
+async function writeDirtyBucket(client: PoolClient, bucket: DirtyBucket): Promise<void> {
+  await client.query(
+    `INSERT INTO measurement_dirty_buckets(
+       measurement_calculation_id,granularity,bucket_start,bucket_end,
+       scope_key,dirty_revision,dirty_reasons
+     )
+     VALUES ($1,$2,$3,$4,'GLOBAL',$5,$6::jsonb)
+     ON CONFLICT (measurement_calculation_id,granularity,bucket_start,scope_key)
+     DO UPDATE SET
+       bucket_end=EXCLUDED.bucket_end,
+       dirty_revision=measurement_dirty_buckets.dirty_revision+EXCLUDED.dirty_revision,
+       dirty_reasons=measurement_dirty_buckets.dirty_reasons||EXCLUDED.dirty_reasons,
+       lease_owner=NULL,lease_expires_at=NULL,updated_at=now()`,
+    [bucket.calculationId,bucket.granularity,bucket.start,bucket.end,bucket.reasons.length,JSON.stringify(bucket.reasons)],
+  );
+}
+
 async function markDirty(
   client: PoolClient,
   calculationId: string,
   candidate: Pick<CandidateFact, "measurementKey" | "eventTime" | "eventDate">,
   reason: string,
+  accumulator?: DirtyBucketAccumulator,
 ): Promise<void> {
   const registration = getMeasurementRegistration(candidate.measurementKey);
   if (!registration) throw new Error(`Unknown measurement ${candidate.measurementKey}`);
-
   for (const granularity of registration.definition.supportedGranularities) {
     if (candidate.eventDate && granularity !== "DAY") continue;
-    if (!candidate.eventDate && !candidate.eventTime) {
-      throw new Error("Measurement fact candidate has no event time or date");
-    }
-
-    const bucket = candidate.eventDate
-      ? bucketForDate(candidate.eventDate)
-      : bucketForInstant(candidate.eventTime as string, granularity);
-
-    await client.query(
-      `INSERT INTO measurement_dirty_buckets(
-         measurement_calculation_id,granularity,bucket_start,bucket_end,
-         scope_key,dirty_revision,dirty_reasons
-       )
-       VALUES ($1,$2,$3,$4,'GLOBAL',1,jsonb_build_array($5::text))
-       ON CONFLICT (measurement_calculation_id,granularity,bucket_start,scope_key)
-       DO UPDATE SET
-         bucket_end=EXCLUDED.bucket_end,
-         dirty_revision=measurement_dirty_buckets.dirty_revision+1,
-         dirty_reasons=measurement_dirty_buckets.dirty_reasons||EXCLUDED.dirty_reasons,
-         lease_owner=NULL,lease_expires_at=NULL,updated_at=now()`,
-      [calculationId, granularity, bucket.start, bucket.end, reason],
-    );
+    if (!candidate.eventDate && !candidate.eventTime) throw new Error("Measurement fact candidate has no event time or date");
+    const bucket = candidate.eventDate ? bucketForDate(candidate.eventDate) : bucketForInstant(candidate.eventTime as string,granularity);
+    const dirty = {calculationId,granularity,start:bucket.start,end:bucket.end,reasons:[reason]};
+    if (accumulator) accumulator.add(dirty);
+    else await writeDirtyBucket(client,dirty);
   }
 }
 
@@ -401,6 +376,7 @@ export async function applyMeasurementFactCandidate(input: {
   rawRecordId?: string | null;
   previousRawRecordId?: string | null;
   reason?: string;
+  dirtyBuckets?: DirtyBucketAccumulator;
 }): Promise<boolean> {
   const current = await input.client.query<FactHeadRow>(
     `SELECT head.current_fact_id,fact.revision_number,fact.input_fingerprint,
@@ -425,6 +401,7 @@ export async function applyMeasurementFactCandidate(input: {
         eventDate: prior.event_date,
       },
       "FACT_REVISED",
+      input.dirtyBuckets,
     );
   }
 
@@ -523,6 +500,7 @@ export async function applyMeasurementFactCandidate(input: {
     input.calculationId,
     input.candidate,
     input.reason ?? (prior ? "FACT_REVISED" : "NEW_FACT"),
+    input.dirtyBuckets,
   );
   return true;
 }
@@ -551,9 +529,12 @@ async function persistSuccess(input: {
   canonical?: CanonicalProjectionInput;
   raw?: RawProjectionInput;
 }): Promise<void> {
-  await withTransaction(async (client) => {
+  const committed = await withTransaction(async (client) => {
     await assertLease(client, input.job.id, input.workerId);
     let written = 0;
+    const dirtyBuckets = new DirtyBucketAccumulator(false);
+    // Entity history locks precede fact and bucket locks throughout projection.
+    if (input.canonical) await processEntityObservations({ client, canonical: input.canonical, dirtyBuckets });
 
     for (const candidate of input.candidates) {
       if (candidate.measurementKey !== input.job.measurementKey) {
@@ -567,15 +548,14 @@ async function persistSuccess(input: {
         canonicalRecordId: input.canonical?.id ?? null,
         rawRecordId: input.raw?.id ?? null,
         previousRawRecordId: input.raw?.previousRawRecord?.id ?? null,
+        dirtyBuckets,
       });
       if (changed) written += 1;
     }
 
-    if (input.canonical) {
-      await processEntityObservations({ client, canonical: input.canonical });
-    }
+    await dirtyBuckets.flush(client);
 
-    await client.query(
+    const updated = await client.query(
       `UPDATE measurement_projection_jobs
        SET state='SUCCEEDED',output_fact_count=$2,finished_at=now(),
            lease_owner=NULL,lease_expires_at=NULL,
@@ -583,7 +563,9 @@ async function persistSuccess(input: {
        WHERE id=$1`,
       [input.job.id, written],
     );
+    return updated.rowCount ?? 0;
   });
+  observeCommittedQueueTransition("committedSucceeded", committed);
 }
 
 async function persistFailure(
@@ -631,13 +613,17 @@ async function persistFailure(
   });
 }
 
-export async function projectionTick(workerId: string): Promise<boolean> {
-  const job = await claimProjectionJob(workerId);
+export async function projectionTick(workerId: string,order:ProjectionDispatchOrder="legacy"): Promise<boolean> {
+  if(order!=="legacy"&&order!=="replay-chronological")throw new Error("Invalid projection dispatch order");
+  const job = await claimProjectionJob(workerId,order);
   if (!job) return false;
+  observeCommittedClaim(job.attemptCount);
 
   const projector = measurementSourceProjectors.get(job.sourceKey);
   if (!projector) {
-    await persistFailure(job, workerId, new Error(`No NODE-3 projector for ${job.sourceKey}`));
+    const error = new Error(`No NODE-3 projector for ${job.sourceKey}`);
+    observeHandledWorkerError(error);
+    await persistFailure(job, workerId, error);
     return true;
   }
 
@@ -660,6 +646,7 @@ export async function projectionTick(workerId: string): Promise<boolean> {
       });
     }
   } catch (error) {
+      observeHandledWorkerError(error);
     await persistFailure(job, workerId, error);
   }
 

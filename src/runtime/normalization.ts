@@ -118,7 +118,7 @@ async function persistNormalizationSuccess(input: {
         semanticBoundary: adapter.definition.semanticBoundary,
         normalizationVersion: input.job.normalizationVersion,
       });
-      const result = await client.query(
+      const result = await client.query<{ id: string }>(
         `INSERT INTO canonical_evidence_records(
            raw_record_id, source_definition_id, source_record_id, upstream_origin_key,
            canonical_key, record_kind, received_at, published_at, effective_at,
@@ -127,7 +127,8 @@ async function persistNormalizationSuccess(input: {
          ) VALUES (
            $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb,$13::jsonb,$14::jsonb,$15,$16,$17,$18
          )
-         ON CONFLICT (raw_record_id, normalization_version, canonical_key, record_kind) DO NOTHING`,
+         ON CONFLICT (raw_record_id, normalization_version, canonical_key, record_kind) DO NOTHING
+         RETURNING id`,
         [
           input.job.rawRecordId,
           input.job.sourceDefinitionId,
@@ -149,6 +150,13 @@ async function persistNormalizationSuccess(input: {
           normalizedSha256,
         ],
       );
+      for (const row of result.rows) {
+        await client.query(
+          `INSERT INTO canonical_measurement_outbox(canonical_record_id)
+           VALUES ($1) ON CONFLICT DO NOTHING`,
+          [row.id],
+        );
+      }
       written += result.rowCount ?? 0;
     }
     await client.query(

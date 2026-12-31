@@ -319,6 +319,14 @@ export async function persistWorkSuccess(input: {
         records: batch,
       });
       inserted += rawRecordIds.length;
+      if (rawRecordIds.length > 0) {
+        await client.query(
+          `INSERT INTO raw_measurement_outbox(raw_record_id)
+           SELECT unnest($1::uuid[])
+           ON CONFLICT DO NOTHING`,
+          [rawRecordIds],
+        );
+      }
       await enqueueNormalizationJobs({
         client,
         rawRecordIds,

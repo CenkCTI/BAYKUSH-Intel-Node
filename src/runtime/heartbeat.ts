@@ -1,5 +1,5 @@
 import { config } from "../config.js";
-import { pool } from "../db/pool.js";
+import { pool, databasePerformanceSnapshot } from "../db/pool.js";
 import { recordHeartbeat } from "./repository.js";
 
 export type RuntimeComponent = "API" | "SCHEDULER" | "WORKER" | "NORMALIZER" | "MEASUREMENT" | "BACKFILL" | "STREAM_WORKER" | "RECOVERY_WORKER" | "DISCOVERY_WORKER";
@@ -17,9 +17,14 @@ async function persistHeartbeat(component: RuntimeComponent, metadata: Record<st
   );
 }
 
-export function startHeartbeatLoop(component: RuntimeComponent, metadata: Record<string, unknown> = {}): () => void {
+// The existing heartbeat write path, shared with the isolated acceptance runner.
+export async function publishRuntimeHeartbeat(component: RuntimeComponent, metadata: Record<string, unknown> = {}): Promise<void> {
+  await persistHeartbeat(component, { ...metadata, databasePerformance: databasePerformanceSnapshot() });
+}
+
+export function startHeartbeatLoop(component: RuntimeComponent, metadata: Record<string, unknown> | (() => Record<string, unknown>) = {}): () => void {
   let stopped = false;
-  const send = async () => { if (stopped) return; try { await persistHeartbeat(component, metadata); } catch (error) { console.error(`[${component}] heartbeat failed`, error); } };
+  const send = async () => { if (stopped) return; try { await publishRuntimeHeartbeat(component, typeof metadata === "function" ? metadata() : metadata); } catch (error) { console.error(`[${component}] heartbeat failed`, error); } };
   void send(); const timer = setInterval(() => void send(), config.heartbeatIntervalMs); timer.unref();
   return () => { stopped = true; clearInterval(timer); };
 }

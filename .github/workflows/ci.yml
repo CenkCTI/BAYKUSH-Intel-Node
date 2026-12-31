@@ -49,6 +49,34 @@ jobs:
           npm run test:node4-backfill
       - name: NODE-8C database role acceptance
         run: node scripts/node8-db-role-acceptance.mjs
+      - name: NODE-8P bounded queue PostgreSQL acceptance
+        env:
+          NODE8P_QUEUE_TEST_CONFIRMED: "true"
+        run: npx tsx scripts/test-node8p-queues.ts
+      - name: NODE-8P read-only database baseline PostgreSQL acceptance
+        env:
+          NODE8P_QUEUE_TEST_CONFIRMED: "true"
+        run: npx tsx scripts/test-node8p-db-baseline.ts
+      - name: NODE-8P integrated worker heartbeat and read-only API acceptance
+        env:
+          NODE8P_INTEGRATION_TEST_CONFIRMED: "true"
+        run: |
+          npx tsx scripts/test-node8p-integration.ts worker
+          npx tsx scripts/test-node8p-integration.ts api
+      - name: NODE-8P activity candidate SQL parity and benchmark
+        env:
+          NODE8P_SQL_FIXTURE_CONFIRMED: "true"
+          NODE8P_SQL_INDEX_FIXTURE_CONFIRMED: "true"
+        run: npx tsx scripts/node8p-activity-query-benchmark.ts fixture
+      - name: NODE-8P Measurement candidate SQL and insert parity benchmark
+        env:
+          NODE8P_SQL_FIXTURE_CONFIRMED: "true"
+          NODE8P_SQL_INDEX_FIXTURE_CONFIRMED: "true"
+        run: npx tsx scripts/node8p-measurement-query-benchmark.ts fixture
+      - name: NODE-8P novelty selection microbenchmark
+        env:
+          NODE8P_SQL_FIXTURE_CONFIRMED: "true"
+        run: npx tsx scripts/node8p-novelty-query-benchmark.ts
       - name: NODE-8G operations health acceptance
         run: npm run test:node8g
       - name: NODE-8H deterministic release and rollback acceptance
@@ -89,6 +117,10 @@ jobs:
         run: npm run node3:final-audit
       - name: NODE-3 measurement security audit
         run: npm run node3:security-audit
+      - name: NODE-8P committed backlog worker parity (disposable CI clones)
+        env:
+          NODE8P_BACKLOG_E2E_CONFIRMED: "true"
+        run: npx tsx scripts/test-node8p-backlog-e2e.ts
       - name: NODE-6.2 semantic unit acceptance
         run: npm run test:node6-2
       - name: NODE-6.2 PostgreSQL recovery acceptance
@@ -100,6 +132,8 @@ jobs:
       - name: NODE-6.2 security boundary audit
         run: npm run node6-2:security-audit
       - name: NODE-7 PostgreSQL discovery acceptance
+        env:
+          NODE8P_ACTIVITY_ACCEPTANCE_CONFIRMED: "true"
         run: npm run test:node7
       - name: Validate NODE-3 compose overlay
         run: docker compose -f docker-compose.yml -f docker-compose.node3.yml config >/dev/null

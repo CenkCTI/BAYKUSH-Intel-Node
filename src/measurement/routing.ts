@@ -1,3 +1,4 @@
+import { observeCommittedQueueTransition } from "../runtime/worker-telemetry.js";
 import { createHash } from "node:crypto";
 import type { PoolClient } from "pg";
 import { withTransaction } from "../db/pool.js";
@@ -452,7 +453,7 @@ async function materialize(
 }
 
 export async function routingMeasurementTick(): Promise<boolean> {
-  return withTransaction(async (client) => {
+  const removed = await withTransaction(async (client) => {
     const dirty = await client.query<{
       source_definition_id: string;
       bucket_start: Date;
@@ -466,7 +467,7 @@ export async function routingMeasurementTick(): Promise<boolean> {
       [ROUTING_FINALIZATION_DELAY_SECONDS],
     );
     const row = dirty.rows[0];
-    if (!row) return false;
+    if (!row) return null;
 
     const minuteStart = row.bucket_start.toISOString();
     await finalizeMinute(client, row.source_definition_id, minuteStart);
@@ -483,11 +484,14 @@ export async function routingMeasurementTick(): Promise<boolean> {
       });
     }
 
-    await client.query(
+    const deleted = await client.query(
       `DELETE FROM routing_measurement_dirty_minutes
        WHERE source_definition_id=$1 AND bucket_start=$2`,
       [row.source_definition_id, row.bucket_start],
     );
-    return true;
+    return deleted.rowCount ?? 0;
   });
+  if (removed === null) return false;
+  observeCommittedQueueTransition("committedRemoved", removed);
+  return true;
 }

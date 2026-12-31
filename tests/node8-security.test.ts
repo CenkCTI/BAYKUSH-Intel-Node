@@ -101,6 +101,21 @@ describe("NODE-8 secret and service-auth boundary", () => {
     expect(await second.text()).not.toContain(TOKEN_A);
   });
 
+  it("protects the process-local performance snapshot with ops:read", async () => {
+    const base = await startServer([
+      { id: "citem", token: TOKEN_A, scopes: ["techint:read"] },
+      { id: "ops", token: TOKEN_B, scopes: ["ops:read"] },
+    ]);
+    expect((await get(base, "/v1/ops/performance")).status).toBe(401);
+    expect((await get(base, "/v1/ops/performance", TOKEN_A)).status).toBe(403);
+    const response = await get(base, "/v1/ops/performance", TOKEN_B);
+    expect(response.status).toBe(200);
+    const body = await response.text();
+    expect(body).toContain("NODE8P_API_PERFORMANCE_V1");
+    expect(body).toContain("NODE8P_DB_POOL_V1");
+    expect(body).not.toContain(TOKEN_B);
+  });
+
   it("adds API hardening headers while keeping browser CORS closed", async () => {
     const base = await startServer([
       { id: "headers", token: TOKEN_A, scopes: ["techint:read"] },
