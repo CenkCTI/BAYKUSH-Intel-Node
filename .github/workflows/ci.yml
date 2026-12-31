@@ -132,6 +132,8 @@ jobs:
       - name: NODE-6.2 security boundary audit
         run: npm run node6-2:security-audit
       - name: NODE-7 PostgreSQL discovery acceptance
+        env:
+          NODE8P_ACTIVITY_ACCEPTANCE_CONFIRMED: "true"
         run: npm run test:node7
       - name: Validate NODE-3 compose overlay
         run: docker compose -f docker-compose.yml -f docker-compose.node3.yml config >/dev/null

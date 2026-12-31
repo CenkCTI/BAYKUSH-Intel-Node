@@ -6,6 +6,8 @@ import { processNode7ConvergenceBatch } from "../convergence.js";
 import { processNode7DiscoveryBatch } from "../discovery.js";
 import { processNode7GeographyBatch } from "../geography/runtime.js";
 
+const activityFlag=process.env.NODE8P_ACTIVITY_INCREMENTAL_ENABLED??"false";
+if(activityFlag!=="true"&&activityFlag!=="false")throw new Error("Invalid NODE8P_ACTIVITY_INCREMENTAL_ENABLED");
 const workerId = `node7-discovery-${process.pid}-${randomUUID()}`;
 const idleDelayMs = 2_000;
 const activeDelayMs = 250;
@@ -18,7 +20,7 @@ async function sleep(ms: number): Promise<void> {
 
 async function main(): Promise<void> {
   while (true) {
-    const activity = await telemetry.measure("activity", () => processNode7ActivityBatch({ workerId, queueLimit: 500, processLimit: 100 }));
+    const activity = await telemetry.measure("activity", () => processNode7ActivityBatch({ workerId, queueLimit: 500, processLimit: 100, incremental:activityFlag==="true" }));
     const convergence = await telemetry.measure("convergence", () => processNode7ConvergenceBatch({ workerId, queueLimit: 500, processLimit: 100 }));
     const discovery = await telemetry.measure("discovery", () => processNode7DiscoveryBatch({ workerId, queueLimit: 500, processLimit: 100 }));
     const geography = await telemetry.measure("geography", () => processNode7GeographyBatch({ workerId, queueLimit: 250, processLimit: 25 }));

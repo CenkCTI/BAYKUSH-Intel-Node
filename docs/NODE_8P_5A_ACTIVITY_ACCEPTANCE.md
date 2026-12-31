@@ -1,0 +1,10 @@
+# NODE-8P.5A — Activity projection staged acceptance
+
+The outbox and bounded replay foundation are followed by durable reconciliation (5A.5), optional worker integration (5A.6), migrated-schema parity, failure and concurrency acceptance (5A.7), and reproducible discovery scaling measurements (5A.8).
+
+- The default is legacy. NODE8P_ACTIVITY_INCREMENTAL_ENABLED=true is an explicit staged option; do not mix legacy and candidate workers during cutover. No production activation is authorized by this PR.
+- Atomic outbox acknowledgement follows durable idempotent enqueue. Candidate replay uses immutable revision UUIDs, a persisted cursor and generation; policy or convergence capability changes restart the scan. Late committed revisions behind the cursor are covered by the outbox. Disabled capabilities retain their events; existing bucket disabling semantics are unchanged.
+- Candidate enqueue includes previous and current time windows for corrected revisions. Jobs are ordered consistently across replay and outbox. An active policy shared lock gates candidate claims; old queued jobs remain retained and are not processed by candidate workers.
+- CI NODE7 acceptance enables NODE8P_ACTIVITY_ACCEPTANCE_CONFIRMED on its isolated migrated database. Savepoint fixtures compare job identities, receipts, output heads, members and lineage; test concurrent claim, rollback, partial receipt repair, corrected windows, capability and policy generations and stale jobs.
+- NODE8P_ACTIVITY_SCALING reports three samples per mode for identical 250 synthetic revision/500 job discovery trials. This is enqueue-only, not production throughput or end-to-end scaling. NODE8P_ACTIVITY_WORKER_PARITY is a small end-to-end correctness fixture, not a statistically meaningful speed benchmark.
+- Operational cutover requires separate authorization, migration verification, baseline monitoring, legacy/candidate worker exclusivity and rollback review. Reverting the flag preserves the historical legacy behavior (including its original partial-receipt and timestamp correction limitations); it is not a reversible migration.
