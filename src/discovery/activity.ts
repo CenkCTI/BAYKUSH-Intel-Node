@@ -203,7 +203,7 @@ async function claimActivityJob(client: PoolClient, workerId: string, policyId:s
     `WITH candidate AS (
        SELECT id FROM node7_projection_jobs
        WHERE projection_kind='ENTITY_ACTIVITY'
-         AND state IN ('QUEUED','FAILED')
+         AND (state IN ('QUEUED','FAILED') OR (state='RUNNING' AND lease_expires_at<now()))
          AND ($2::uuid IS NULL OR policy_revision_id=$2)
          AND available_at <= now()
          AND (lease_expires_at IS NULL OR lease_expires_at < now())

@@ -308,6 +308,7 @@ async function compositionIncrementalAcceptance(source:SourceRow):Promise<void>{
     const drained=await drainCompositionOutboxTransaction(c,250);
     assert.equal(drained.processed,revisionIds.length);
     const process=async()=>{for(let i=0;i<1000;i++){const result=await processDiscoveryJobTransaction(c,"node8p-composition-fixture",true);if(!result.succeeded){assert.equal(result.attemptCount,null);return;}}throw new Error("Composition jobs did not converge");};
+    await c.query("UPDATE node7_projection_jobs SET state='RUNNING',lease_owner='stale-discovery',lease_expires_at=now()-interval '1 second' WHERE projection_kind='DISCOVERY' AND subject_key=$1",[entityKey]);
     await process();
     const predecessor=(await c.query<{previous_activity_bucket_revision_id:string|null}>(`SELECT input.previous_activity_bucket_revision_id
       FROM discovery_finding_heads head
@@ -484,6 +485,7 @@ async function activityIncrementalAcceptance(source:SourceRow):Promise<void>{
     assert.ok(hour);
     await c.query(`INSERT INTO node7_projection_jobs(projection_kind,subject_type,subject_key,resolution,window_start,window_end,policy_revision_id,trigger_observation_revision_id,idempotency_key)
       VALUES('ENTITY_ACTIVITY','CVE',$1,$2,$3,$4,$5,$6,$7)`,[hour.subject_key,hour.resolution,hour.window_start,hour.window_end,hour.policy_revision_id,inst.revisionId,hour.idempotency_key]);
+    await c.query("UPDATE node7_projection_jobs SET state='RUNNING',lease_owner='stale-activity',lease_expires_at=now()-interval '1 second' WHERE idempotency_key=$1",[hour.idempotency_key]);
     await process(true);
     assert.equal(await count("SELECT count(*)::int AS n FROM node7_projection_receipts WHERE entity_observation_revision_id=$1 AND projection_kind='ENTITY_ACTIVITY'",[inst.revisionId]),1);
     assert.deepEqual(await drainActivityOutboxTransaction(c,250),{processed:2,queued:2});
@@ -519,6 +521,7 @@ async function activityIncrementalAcceptance(source:SourceRow):Promise<void>{
     await c.query("SAVEPOINT convergence_incremental");
     const convergenceQueued=await drainConvergenceOutboxTransaction(c,250);
     assert.deepEqual(convergenceQueued,{processed:3,queued:3});
+    await c.query("UPDATE node7_projection_jobs SET state='RUNNING',lease_owner='stale-convergence',lease_expires_at=now()-interval '1 second' WHERE projection_kind='CONVERGENCE' AND trigger_activity_bucket_revision_id=ANY($1::uuid[])",[convergenceIds]);
     await convergenceProcess();
     assert.equal(await count("SELECT count(*)::int AS n FROM convergence_projection_receipts WHERE activity_bucket_revision_id=ANY($1::uuid[])",[convergenceIds]),3);
     await c.query("ROLLBACK TO SAVEPOINT convergence_incremental");await c.query("RELEASE SAVEPOINT convergence_incremental");
