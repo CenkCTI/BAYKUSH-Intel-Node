@@ -72,12 +72,13 @@ interface ConvergenceJobRow {
   trigger_activity_bucket_revision_id: string;
 }
 
-async function claimConvergenceJob(client: PoolClient, workerId: string): Promise<ConvergenceJobRow | null> {
+async function claimConvergenceJob(client: PoolClient, workerId: string, policyId: string | null = null): Promise<ConvergenceJobRow | null> {
   const claimed = await client.query<ConvergenceJobRow>(
     `WITH candidate AS (
        SELECT id FROM node7_projection_jobs
        WHERE projection_kind='CONVERGENCE'
          AND state IN ('QUEUED','FAILED')
+         AND ($2::uuid IS NULL OR policy_revision_id=$2)
          AND available_at <= now()
          AND (lease_expires_at IS NULL OR lease_expires_at < now())
        ORDER BY created_at,id
@@ -93,7 +94,7 @@ async function claimConvergenceJob(client: PoolClient, workerId: string): Promis
      RETURNING job.id,job.attempt_count,job.subject_type,job.subject_key,job.resolution,
                job.window_start,job.window_end,job.policy_revision_id,
                job.trigger_activity_bucket_revision_id`,
-    [workerId],
+    [workerId, policyId],
   );
   return claimed.rows[0] ?? null;
 }
@@ -352,32 +353,184 @@ async function recomputeConvergence(client: PoolClient, job: ConvergenceJobRow):
   );
 }
 
-export async function processNextConvergenceJob(workerId: string): Promise<boolean> {
+interface PendingConvergenceOutboxRow {
+  activity_revision_id: string;
+}
+
+interface ConvergenceReplayRow {
+  activity_revision_id: string;
+  entity_type: string;
+  entity_key: string;
+  resolution: "HOUR" | "DAY";
+  bucket_start: Date;
+  bucket_end: Date;
+  policy_revision_id: string;
+}
+
+async function enqueueConvergenceRows(client: PoolClient, rows: ConvergenceReplayRow[]): Promise<number> {
+  let queued = 0;
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (seen.has(row.activity_revision_id)) continue;
+    seen.add(row.activity_revision_id);
+    const idempotencyKey = sha256({
+      projectionKind: "CONVERGENCE",
+      activityRevisionId: row.activity_revision_id,
+      policyRevisionId: row.policy_revision_id,
+    });
+    const inserted = await client.query(
+      `INSERT INTO node7_projection_jobs(
+         projection_kind,subject_type,subject_key,resolution,window_start,window_end,
+         policy_revision_id,trigger_activity_bucket_revision_id,idempotency_key
+       ) VALUES ('CONVERGENCE',$1,$2,$3,$4,$5,$6,$7,$8)
+       ON CONFLICT (idempotency_key) DO NOTHING`,
+      [row.entity_type,row.entity_key,row.resolution,row.bucket_start,row.bucket_end,
+       row.policy_revision_id,row.activity_revision_id,idempotencyKey],
+    );
+    queued += inserted.rowCount ?? 0;
+  }
+  return queued;
+}
+
+async function currentConvergenceRows(
+  client: PoolClient,
+  revisionIds: string[],
+  policyId: string,
+): Promise<ConvergenceReplayRow[]> {
+  if (revisionIds.length === 0) return [];
+  const result = await client.query<ConvergenceReplayRow>(
+    `SELECT head.current_revision_id AS activity_revision_id, head.entity_type,head.entity_key,
+            head.resolution,head.bucket_start,head.bucket_end,$2::uuid AS policy_revision_id
+     FROM entity_activity_bucket_revisions revision
+     JOIN entity_activity_bucket_heads head
+       ON head.entity_type=revision.entity_type AND head.entity_key=revision.entity_key
+      AND head.resolution=revision.resolution AND head.bucket_start=revision.bucket_start
+     WHERE revision.id=ANY($1::uuid[])
+     ORDER BY head.current_revision_id`,
+    [revisionIds,policyId],
+  );
+  return result.rows;
+}
+
+export async function drainConvergenceOutboxTransaction(
+  client: PoolClient,
+  limit: number,
+): Promise<{processed:number;queued:number}> {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 250) throw new Error("Invalid convergence outbox limit");
+  const policyId = (await client.query<{current_revision_id:string}>(
+    "SELECT current_revision_id FROM node7_derivation_policy_heads WHERE policy_key='CONVERGENCE' FOR SHARE",
+  )).rows[0]?.current_revision_id;
+  if (!policyId) return {processed:0,queued:0};
+  await client.query("SELECT entity_type FROM node7_entity_capabilities ORDER BY entity_type FOR SHARE");
+  const events = await client.query<PendingConvergenceOutboxRow>(
+    `SELECT entity_activity_revision_id AS activity_revision_id
+     FROM entity_convergence_outbox
+     WHERE processed_at IS NULL
+     ORDER BY created_at,entity_activity_revision_id
+     LIMIT $1 FOR UPDATE SKIP LOCKED`,
+    [limit],
+  );
+  const ids = events.rows.map(row => row.activity_revision_id);
+  const rows = await currentConvergenceRows(client,ids,policyId);
+  const queued = await enqueueConvergenceRows(client,rows);
+  const ack = await client.query(
+    "UPDATE entity_convergence_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE entity_activity_revision_id=ANY($1::uuid[]) AND processed_at IS NULL",
+    [ids],
+  );
+  if ((ack.rowCount ?? 0) !== ids.length) throw new Error("Convergence outbox acknowledgement mismatch");
+  return {processed:ids.length,queued};
+}
+
+export async function reconcileConvergenceTransaction(
+  client: PoolClient,
+  limit: number,
+): Promise<{queued:number;complete:boolean;generation:string}> {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 250) throw new Error("Invalid convergence reconciliation limit");
+  const policyId = (await client.query<{current_revision_id:string}>(
+    "SELECT current_revision_id FROM node7_derivation_policy_heads WHERE policy_key='CONVERGENCE' FOR SHARE",
+  )).rows[0]?.current_revision_id;
+  if (!policyId) return {queued:0,complete:false,generation:"0"};
+  const caps = await client.query<{entity_type:string;convergence_enabled:boolean}>(
+    "SELECT entity_type,convergence_enabled FROM node7_entity_capabilities ORDER BY entity_type FOR SHARE",
+  );
+  const signature = sha256(caps.rows);
+  await client.query(
+    `INSERT INTO entity_convergence_reconciliation(singleton,policy_revision_id,capability_sha256)
+     VALUES(true,$1,$2) ON CONFLICT(singleton) DO NOTHING`,
+    [policyId,signature],
+  );
+  const state = (await client.query<{
+    policy_revision_id:string; capability_sha256:string; cursor_activity_revision_id:string|null;
+    complete:boolean; generation:string;
+  }>(
+    `SELECT policy_revision_id,capability_sha256,cursor_activity_revision_id,complete,generation::text
+     FROM entity_convergence_reconciliation WHERE singleton FOR UPDATE`,
+  )).rows[0];
+  if (!state) throw new Error("Missing convergence reconciliation state");
+  const changed = state.policy_revision_id !== policyId || state.capability_sha256 !== signature;
+  if (!changed && state.complete) return {queued:0,complete:true,generation:state.generation};
+  const page = await client.query<ConvergenceReplayRow>(
+    `SELECT head.current_revision_id AS activity_revision_id,head.entity_type,head.entity_key,
+            head.resolution,head.bucket_start,head.bucket_end,$3::uuid AS policy_revision_id
+     FROM entity_activity_bucket_revisions revision
+     JOIN entity_activity_bucket_heads head
+       ON head.current_revision_id=revision.id
+     JOIN node7_entity_capabilities capability
+       ON capability.entity_type=head.entity_type AND capability.convergence_enabled=true
+     WHERE ${state.cursor_activity_revision_id === null ? "$1::uuid IS NULL" : "revision.id>$1::uuid"}
+     ORDER BY revision.id LIMIT $2`,
+    [state.cursor_activity_revision_id,limit,policyId],
+  );
+  const queued = await enqueueConvergenceRows(client,page.rows);
+  const nextCursor = page.rows.at(-1)?.activity_revision_id ?? state.cursor_activity_revision_id;
+  const complete = page.rows.length < limit;
+  const updated = await client.query<{generation:string}>(
+    `UPDATE entity_convergence_reconciliation
+     SET policy_revision_id=$1,capability_sha256=$2,cursor_activity_revision_id=$3,
+         complete=$4,generation=generation+CASE WHEN $5 THEN 1 ELSE 0 END,updated_at=now()
+     WHERE singleton RETURNING generation::text`,
+    [policyId,signature,nextCursor,complete,changed],
+  );
+  return {queued,complete,generation:updated.rows[0]!.generation};
+}
+
+export async function processConvergenceJobTransaction(
+  client: PoolClient,
+  workerId: string,
+  activeOnly = false,
+): Promise<{succeeded:boolean;attemptCount:number|null}> {
   if (!workerId.trim()) throw new Error("NODE-7 convergence worker requires a worker id");
-  let attemptCount: number | null = null;
-  const succeeded = await withTransaction(async (client) => {
-    const job = await claimConvergenceJob(client, workerId);
-    if (!job) return false;
-    attemptCount = job.attempt_count;
-    try {
-      await recomputeConvergence(client, job);
-      return true;
-    } catch (error) {
-      observeHandledWorkerError(error);
-      const message = error instanceof Error ? error.message.slice(0, 500) : "Unknown NODE-7 convergence error";
-      await client.query(
-        `UPDATE node7_projection_jobs
-         SET state='FAILED',lease_owner=NULL,lease_expires_at=NULL,
-             available_at=now()+interval '30 seconds',failure_code='CONVERGENCE_PROJECTION_FAILED',
-             failure_message=$2,finished_at=now(),updated_at=now()
-         WHERE id=$1`,
-        [job.id, message],
-      );
-      return false;
-    }
+  let policyId: string|null = null;
+  if (activeOnly) {
+    policyId = (await client.query<{current_revision_id:string}>(
+      "SELECT current_revision_id FROM node7_derivation_policy_heads WHERE policy_key='CONVERGENCE' FOR SHARE",
+    )).rows[0]?.current_revision_id ?? null;
+    if (!policyId) return {succeeded:false,attemptCount:null};
+  }
+  const job = await claimConvergenceJob(client,workerId,policyId);
+  if (!job) return {succeeded:false,attemptCount:null};
+  try {
+    await recomputeConvergence(client,job);
+    return {succeeded:true,attemptCount:job.attempt_count};
+  } catch (error) {
+    observeHandledWorkerError(error);
+    const message = error instanceof Error ? error.message.slice(0,500) : "Unknown NODE-7 convergence error";
+    await client.query(`UPDATE node7_projection_jobs SET state='FAILED',lease_owner=NULL,lease_expires_at=NULL,
+      available_at=now()+interval '30 seconds',failure_code='CONVERGENCE_PROJECTION_FAILED',
+      failure_message=$2,finished_at=now(),updated_at=now() WHERE id=$1`,[job.id,message]);
+    return {succeeded:false,attemptCount:job.attempt_count};
+  }
+}
+
+export async function processNextConvergenceJob(workerId: string, activeOnly = false): Promise<boolean> {
+  let attemptCount: number|null = null;
+  const succeeded = await withTransaction(async client => {
+    const result = await processConvergenceJobTransaction(client,workerId,activeOnly);
+    attemptCount = result.attemptCount;
+    return result.succeeded;
   });
   if (attemptCount !== null) observeCommittedClaim(attemptCount);
-  if (succeeded) observeCommittedQueueTransition("committedSucceeded", 1);
+  if (succeeded) observeCommittedQueueTransition("committedSucceeded",1);
   return succeeded;
 }
 
@@ -386,13 +539,22 @@ export async function processNode7ConvergenceBatch(input: {
   queueLimit?: number;
   processLimit?: number;
   activityCandidateVariant?: ActivityCandidateVariant;
+  incremental?: boolean;
 }): Promise<{ queued: number; processed: number }> {
-  const queued = await queuePendingConvergenceJobs(input.queueLimit ?? 500, input.activityCandidateVariant);
+  let queued: number;
+  if (input.incremental) {
+    const limit = Math.min(input.queueLimit ?? 250,250);
+    const outbox = await withTransaction(client => drainConvergenceOutboxTransaction(client,limit));
+    const replay = await withTransaction(client => reconcileConvergenceTransaction(client,limit));
+    queued = outbox.queued + replay.queued;
+  } else {
+    queued = await queuePendingConvergenceJobs(input.queueLimit ?? 500, input.activityCandidateVariant);
+  }
   const processLimit = input.processLimit ?? 100;
   if (!Number.isInteger(processLimit) || processLimit < 1 || processLimit > 1_000) throw new Error("Invalid NODE-7 convergence process limit");
   let processed = 0;
   for (let index = 0; index < processLimit; index += 1) {
-    if (!(await processNextConvergenceJob(input.workerId))) break;
+    if (!(await processNextConvergenceJob(input.workerId,input.incremental===true))) break;
     processed += 1;
   }
   return { queued, processed };

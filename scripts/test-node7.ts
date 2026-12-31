@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import { createApiServer } from "../src/api/server.js";
 import { pool } from "../src/db/pool.js";
 import { processNode7ActivityBatch, drainActivityOutboxTransaction, queuePendingActivityProjectionJobsTransaction, processActivityJobTransaction, reconcileActivityTransaction } from "../src/discovery/activity.js";
-import { processNode7ConvergenceBatch } from "../src/discovery/convergence.js";
+import { processNode7ConvergenceBatch, drainConvergenceOutboxTransaction, reconcileConvergenceTransaction, processConvergenceJobTransaction } from "../src/discovery/convergence.js";
 import { processNode7DiscoveryBatch } from "../src/discovery/discovery.js";
 import { WorkerTelemetry } from "../src/runtime/worker-telemetry.js";
 
@@ -418,6 +418,35 @@ async function activityIncrementalAcceptance(source:SourceRow):Promise<void>{
     await process(true);
     assert.deepEqual(await snapshot(),expected);
     console.log("NODE8P_ACTIVITY_WORKER_PARITY "+JSON.stringify({jobs:3,legacyMs,incrementalMs:performance.now()-incrementalStart,scope:"migrated-schema-savepoint"}));
+    const convergenceIds=(await c.query<{id:string}>(`SELECT h.current_revision_id AS id FROM entity_activity_bucket_heads h
+      WHERE h.entity_key IN ('CVE-2099-7091','CVE-2099-7092')`).rows.map(row=>row.id);
+    await c.query("UPDATE entity_convergence_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE processed_at IS NULL AND NOT(entity_activity_revision_id=ANY($1::uuid[]))",[convergenceIds]);
+    assert.equal(await count("SELECT count(*)::int AS n FROM entity_convergence_outbox WHERE entity_activity_revision_id=ANY($1::uuid[]) AND processed_at IS NULL",[convergenceIds]),3);
+    const convergencePrivileges=(await c.query(`SELECT has_table_privilege('baykush_projection','entity_convergence_outbox','SELECT') AS read,
+       has_column_privilege('baykush_projection','entity_convergence_outbox','processed_at','UPDATE') AS ack,
+       has_table_privilege('baykush_projection','entity_convergence_outbox','INSERT,DELETE') AS direct_write,
+       has_table_privilege('baykush_api','entity_convergence_outbox','SELECT') AS api_read`)).rows[0];
+    assert.deepEqual(convergencePrivileges,{read:true,ack:true,direct_write:false,api_read:false});
+    const convergenceProcess=async()=>{
+      for(let i=0;i<1000;i++){
+        const result=await processConvergenceJobTransaction(c,"node8p-convergence-fixture",true);
+        if(!result.succeeded){assert.equal(result.attemptCount,null);return;}
+      }
+      throw new Error("Convergence jobs did not converge");
+    };
+    await c.query("SAVEPOINT convergence_incremental");
+    const convergenceQueued=await drainConvergenceOutboxTransaction(c,250);
+    assert.deepEqual(convergenceQueued,{processed:3,queued:3});
+    await convergenceProcess();
+    assert.equal(await count("SELECT count(*)::int AS n FROM convergence_projection_receipts WHERE activity_bucket_revision_id=ANY($1::uuid[])",[convergenceIds]),3);
+    await c.query("ROLLBACK TO SAVEPOINT convergence_incremental");await c.query("RELEASE SAVEPOINT convergence_incremental");
+    assert.equal(await count("SELECT count(*)::int AS n FROM entity_convergence_outbox WHERE entity_activity_revision_id=ANY($1::uuid[]) AND processed_at IS NULL",[convergenceIds]),3);
+    const replayFirst=await reconcileConvergenceTransaction(c,1);
+    let replay=replayFirst;
+    for(let i=0;i<1000&&!replay.complete;i++) replay=await reconcileConvergenceTransaction(c,250);
+    assert.equal(replay.complete,true);
+    assert.equal((await reconcileConvergenceTransaction(c,250)).queued,0);
+    console.log("NODE8P_CONVERGENCE_ACCEPTANCE "+JSON.stringify({outboxRepair:true,rollback:true,parity:true,reconciliationComplete:true,generation:replay.generation}));
     assert.deepEqual(await drainActivityOutboxTransaction(c,250),{processed:0,queued:0});
     // Discovery-only scaling on identical synthetic revision sets, in rolled-back trials.
     await c.query("SAVEPOINT activity_benchmark");
