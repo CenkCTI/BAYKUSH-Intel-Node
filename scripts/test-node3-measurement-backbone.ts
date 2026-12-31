@@ -353,7 +353,7 @@ async function run(): Promise<void> {
     const id = obsolete.rows[0]?.id;
     assert.ok(id, "deterministic obsolete fixture required");
       await client.query("UPDATE entity_novelty_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE processed_at IS NULL");
-      await client.query(`INSERT INTO entity_novelty_outbox(entity_history_revision_id) VALUES ($1) ON CONFLICT (entity_history_revision_id) DO NOTHING
+      await client.query(`INSERT INTO entity_novelty_outbox(entity_history_revision_id) VALUES ($1)
         ON CONFLICT (entity_history_revision_id) DO UPDATE SET processed_at=NULL`, [id]);
       await client.query("SAVEPOINT node8p_novelty_drain");
       assert.equal(await drainNoveltyOutboxTransaction(client, 1), 1);
