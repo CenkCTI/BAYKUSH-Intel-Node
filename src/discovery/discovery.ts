@@ -92,25 +92,6 @@ export async function queuePendingDiscoveryJobs(limit = 500, activityVariant: Ac
   return queued;
 }
 
-async function queuePendingCompositionJobs(limit = 500, activityVariant: ActivityCandidateVariant = "legacy"): Promise<number> {
-  const rows = await pool.query<PendingActivityRow>(activityCandidateSql("composition", activityVariant), [limit]);
-  let queued = 0;
-  for (const row of rows.rows) {
-    const key = sha256({ projectionKind:"DISCOVERY",inputKind:"ACTIVITY",inputId:row.activity_revision_id,policyRevisionId:row.policy_revision_id });
-    const inserted = await pool.query(
-      `INSERT INTO node7_projection_jobs(
-         projection_kind,subject_type,subject_key,resolution,window_start,window_end,policy_revision_id,
-         trigger_activity_bucket_revision_id,idempotency_key
-       ) VALUES ('DISCOVERY',$1,$2,$3,$4,$5,$6,$7,$8)
-       ON CONFLICT (idempotency_key) DO NOTHING`,
-      [row.entity_type,row.entity_key,row.resolution,row.bucket_start.toISOString(),row.bucket_end.toISOString(),row.policy_revision_id,row.activity_revision_id,key],
-    );
-    queued += inserted.rowCount ?? 0;
-    observeCommittedQueueTransition("committedEnqueued",inserted.rowCount ?? 0);
-  }
-  return queued;
-}
-
 interface DiscoveryJobRow {
   attempt_count: number;
   id: string;
