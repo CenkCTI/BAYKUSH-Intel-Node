@@ -28,7 +28,8 @@ async function sleep(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
 type BatchResult={queued:number;processed:number};
-async function safeStage(name:string,work:()=>Promise<BatchResult>):Promise<BatchResult>{
+type DiscoveryStage="activity"|"convergence"|"discovery"|"geography";
+async function safeStage(name:DiscoveryStage,work:()=>Promise<BatchResult>):Promise<BatchResult>{
   try{return await telemetry.measure(name,work);}
   catch(error){
     observeHandledWorkerError(error);
