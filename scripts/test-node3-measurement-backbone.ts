@@ -484,6 +484,7 @@ async function run(): Promise<void> {
     assert.equal(crossTypeIds.length,3);
     await client.query(`INSERT INTO entity_history_heads(entity_key,entity_type,current_revision_id,first_seen_time,first_seen_date,last_seen_time,last_seen_date,first_source_definition_id,last_source_definition_id,observation_count,source_count,revision_acquisition_basis)
       SELECT entity_key,entity_type,id,first_seen_time,first_seen_date,last_seen_time,last_seen_date,first_source_definition_id,last_source_definition_id,observation_count,source_count,revision_acquisition_basis FROM entity_history_revisions WHERE id=ANY($1::uuid[])`,[crossTypeIds]);
+    await client.query("UPDATE entity_novelty_outbox SET processed_at=GREATEST(clock_timestamp(),created_at) WHERE entity_history_revision_id=ANY($1::uuid[])",[crossTypeIds]);
     // Same durable history, three discovery variants: compare exact fact
     // identity/value/revision provenance, receipts and dirty-bucket state.
     const parityIds=[nid,...crossTypeIds];
