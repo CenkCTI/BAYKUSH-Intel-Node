@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import type { PoolClient } from "pg";
 import { withTransaction } from "../db/pool.js";
 import { canonicalJsonStringify } from "../runtime/raw-record.js";
+import { classifyQueueFailure } from "../runtime/queue-retry.js";
 
 export type Node7ActivityResolution = "HOUR" | "DAY";
 
