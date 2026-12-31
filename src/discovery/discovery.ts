@@ -337,13 +337,10 @@ export async function drainNoveltyOutboxTransaction(client:PoolClient,limit:numb
   const policyId=(await client.query<{current_revision_id:string}>("SELECT current_revision_id FROM node7_derivation_policy_heads WHERE policy_key='DISCOVERY' FOR SHARE")).rows[0]?.current_revision_id;
   if(!policyId)return{processed:0,queued:0};
   await client.query("SELECT entity_type FROM node7_entity_capabilities ORDER BY entity_type FOR SHARE");
-  const events=await client.query<PendingNoveltyOutboxRow>(`SELECT outbox.entity_history_revision_id AS history_revision_id
-    FROM entity_novelty_outbox outbox
-    JOIN entity_history_revisions revision ON revision.id=outbox.entity_history_revision_id
-    JOIN node7_entity_capabilities capability ON capability.entity_type=revision.entity_type AND capability.novelty_enabled=true
-    WHERE outbox.processed_at IS NULL
-    ORDER BY outbox.created_at,outbox.entity_history_revision_id LIMIT $1
-    FOR UPDATE OF outbox SKIP LOCKED`,[limit]);
+  const events=await client.query<PendingNoveltyOutboxRow>(`SELECT entity_history_revision_id AS history_revision_id
+    FROM entity_novelty_outbox
+    WHERE processed_at IS NULL
+    ORDER BY created_at,entity_history_revision_id LIMIT $1 FOR UPDATE SKIP LOCKED`,[limit]);
   const rows=await client.query<NoveltyReplayRow>(`SELECT revision.id AS history_revision_id,revision.entity_type,revision.entity_key,revision.first_seen_time,revision.first_seen_date::text,revision.calculated_at,$2::uuid AS policy_revision_id
     FROM entity_history_revisions revision JOIN node7_entity_capabilities capability ON capability.entity_type=revision.entity_type AND capability.novelty_enabled=true
     WHERE revision.id=ANY($1::uuid[]) ORDER BY revision.id`,[events.rows.map(row=>row.history_revision_id),policyId]);

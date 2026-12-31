@@ -6,9 +6,14 @@ SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
 AS $$
 BEGIN
-  INSERT INTO public.entity_novelty_outbox(entity_history_revision_id)
-  VALUES (NEW.id)
-  ON CONFLICT (entity_history_revision_id) DO NOTHING;
+  IF EXISTS (
+    SELECT 1 FROM public.node7_entity_capabilities
+    WHERE entity_type=NEW.entity_type AND novelty_enabled=true
+  ) THEN
+    INSERT INTO public.entity_novelty_outbox(entity_history_revision_id)
+    VALUES (NEW.id)
+    ON CONFLICT (entity_history_revision_id) DO NOTHING;
+  END IF;
   RETURN NEW;
 END;
 $$;
