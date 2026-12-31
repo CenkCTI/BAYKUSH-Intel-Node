@@ -4,7 +4,9 @@
   "private": true,
   "type": "module",
   "description": "Shared intelligence data runtime for the BAYKUSH ecosystem.",
-  "engines": { "node": ">=20" },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.test.json --noEmit",
@@ -72,7 +74,9 @@
     "start:backfill": "node dist/backfill/main.js",
     "start:stream": "node dist/stream/main.js",
     "start:recovery": "node dist/recovery/main.js",
-    "start:discovery": "node dist/discovery/worker/main.js"
+    "start:discovery": "node dist/discovery/worker/main.js",
+    "node8p:storage-report": "tsx scripts/node8p-storage-report.ts",
+    "test:node8p-storage": "tsx scripts/node8p-storage-report.ts"
   },
   "dependencies": {
     "csv-parse": "^7.0.1",
