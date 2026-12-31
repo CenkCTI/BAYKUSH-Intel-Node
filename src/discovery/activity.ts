@@ -1,7 +1,7 @@
 import { observeHandledWorkerError, observeCommittedQueueTransition, observeCommittedClaim } from "../runtime/worker-telemetry.js";
 import { createHash } from "node:crypto";
 import type { PoolClient } from "pg";
-import { pool, withTransaction } from "../db/pool.js";
+import { withTransaction } from "../db/pool.js";
 import { canonicalJsonStringify } from "../runtime/raw-record.js";
 
 export type Node7ActivityResolution = "HOUR" | "DAY";
