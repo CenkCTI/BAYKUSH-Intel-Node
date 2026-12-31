@@ -10,7 +10,7 @@ const endpoints=[
 ] as const;
 const samples=3;
 const sleep=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
-function percentile(values:number,p:number):number{
+function percentile(values:number[],p:number):number{
  const sorted=[...values].sort((a,b)=>a-b);const index=Math.min(sorted.length-1,Math.max(0,Math.ceil(p*sorted.length)-1));return sorted[index]??0;
 }
 const results=[];
